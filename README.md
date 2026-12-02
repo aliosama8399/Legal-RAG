@@ -476,13 +476,15 @@ python -m scripts.reindex --dir storage/uploads
 python -m scripts.reindex --dir storage/uploads --dry-run
 ```
 
-**Load test & 50-user reranker serving ablation** — 50 concurrent users (`-u 50 -r 5 -t 2m`), artifacts in [`reports/`](reports/):
+**Load test & 50-user reranker serving ablation** — 50 concurrent users (`-u 50 -r 5 -t 2m`), artifacts in [`reports/`](reports/), plus a live interactive Locust Web Dashboard at **`http://localhost:8089`** (`locust-ui` service):
 
 ```bash
-docker compose up -d bento-api
-docker compose --profile loadtest run --rm loadtest
+docker compose --profile metrics up -d locust-ui    # live dashboard on http://localhost:8089
+docker compose --profile loadtest run --rm loadtest   # headless 50-user report -> reports/
 # reports/locust_report.html, reports/locust_report_stats.csv
 ```
+
+![Locust 50-User Load Test Dashboard](docs/assets/locust_dashboard.png)
 
 With Qdrant's in-memory BM25 index cache (`QdrantProvider`, cutting warm `/search` from `11.88 s` on cold scroll to `0.12 s`) and 4 vCPU quota, disabling the CPU cross-encoder on the primary high-concurrency service (`LAW_API_RERANK=false`, matching `.env`) increases 50-user throughput by **20.5x** while dropping aggregate p95 latency from **153.0 s** to **4.2 s**:
 
@@ -511,6 +513,16 @@ CANARY_SPLIT_PERCENT=10    # .env, then restart frontend
 Both variants write their own Langfuse traces, tagged with an
 `X-Canary-Variant` header, so Ragas quality can be compared before widening the
 split. `CANARY_SPLIT_PERCENT=0` disables it.
+
+### Data versioning (DVC & remotes)
+
+Raw PDF sources and processed JSONL corpus artifacts (`src/data/raw/egyptian_civil_code.pdf.dvc`, `dvc.yaml`, `dvc.lock`) are versioned with DVC and three remotes configured in [`.dvc/config`](.dvc/config):
+
+| Remote | URI | Purpose |
+|---|---|---|
+| `gdrive` *(default)* | `gdrive://1OoII14Uhxx0-sGC-0cANZnGUcpLPfmg1` | Google Drive remote (requires a custom Google Cloud `gdrive_client_id` + OAuth login, as Google blocks DVC's legacy shared default client) |
+| `github_http` | `https://raw.githubusercontent.com/aliosama8399/Legal-RAG/fix/rubric-remediation/data/dvc_remote` | Zero-auth HTTPS fallback for remote `dvc pull -r github_http` |
+| `repo_cache` | `../data/dvc_remote` | Local repository cache used by CI & fresh clones (`dvc pull -r repo_cache && dvc repro`) |
 
 ---
 

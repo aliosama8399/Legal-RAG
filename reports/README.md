@@ -8,6 +8,9 @@ produced them.
 
 - `locust_report.html` and `locust_report_stats.csv` capture the winning 50-user production benchmark (`LAW_API_RERANK=false`, **828 requests**, **1.09% errors**, **5.13 RPS**, `p50=1.6s`, `p95=4.2s`).
 - `locust_rerank_off_stats.csv` and `locust_rerank_on_stats.csv` preserve both sides of the 50-concurrent-user reranker ablation (`LAW_API_RERANK=false` vs `LAW_API_RERANK=true` with `bge-reranker-base` on CPU: `5.13 RPS` vs `0.25 RPS`, `p95=4.2s` vs `153.0s`).
+- Live interactive Locust Web UI: `docker compose --profile metrics up -d locust-ui` → `http://localhost:8089`.
+
+![Locust 50-User Load Test Dashboard](../docs/assets/locust_dashboard.png)
 
 ```bash
 docker compose --profile gpu up -d bento-api

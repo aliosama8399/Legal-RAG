@@ -619,7 +619,7 @@ services:
   #   reports/locust_report.csv
   # Run it with:  docker compose --profile loadtest run --rm loadtest
   loadtest:
-    image: python:3.12-slim-bookworm
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     profiles: [ "loadtest" ]
     logging: *default-logging
     working_dir: /app
@@ -629,7 +629,26 @@ services:
       - /bin/sh
       - -c
       - >-
-        pip install --quiet --no-cache-dir locust httpx && mkdir -p reports && locust -f locustfile.py --host http://bento-api:3000 --headless -u 50 -r 5 -t 3m --only-summary --html reports/locust_report.html --csv reports/locust_report
+        mkdir -p reports && uvx --with httpx locust -f locustfile.py --host http://bento-api:3000 --headless -u 50 -r 5 -t 3m --only-summary --html reports/locust_report.html --csv reports/locust_report
+
+  # ---- Interactive Locust Web Dashboard (:8089) ----
+  # Open http://localhost:8089 to run or inspect live load tests in the browser.
+  locust-ui:
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    profiles: [ "loadtest", "metrics" ]
+    restart: ${RESTART_POLICY:-no}
+    logging: *default-logging
+    mem_limit: 512m
+    working_dir: /app
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./:/app
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        uvx --with httpx locust -f locustfile.py --host http://bento-api:3000 --web-host 0.0.0.0 --web-port 8089
 
   # ---- Ragas evaluation job (one-shot, inside the docker network) ----
   # Run it with:  docker compose --profile eval run --rm eval-job
