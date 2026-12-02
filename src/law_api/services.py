@@ -347,7 +347,22 @@ class DocumentIngestionService:
 
     async def list_documents(self, tenant_id: str = "org_default") -> list[dict]:
         if self.tenant_store is not None:
-            return self.tenant_store.list_documents_meta(tenant_id)
+            meta = self.tenant_store.list_documents_meta(tenant_id)
+            if meta:
+                return meta
+            storage_docs = await self.storage.list_documents(tenant_id=tenant_id)
+            for doc in storage_docs:
+                self.tenant_store.upsert_document_meta(
+                    tenant_id=tenant_id,
+                    document_id=int(doc["document_id"]),
+                    filename=doc.get("filename") or f"document-{doc['document_id']}.pdf",
+                    chunk_count=int(doc.get("chunk_count", 0)),
+                    status="ready",
+                    embedding_model=doc.get("embedding_model", ""),
+                )
+            if storage_docs:
+                return self.tenant_store.list_documents_meta(tenant_id)
+            return meta
         return await self.storage.list_documents(tenant_id=tenant_id)
 
     async def delete_document(self, document_id: int, tenant_id: str = "org_default") -> bool:

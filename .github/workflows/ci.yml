@@ -1,8 +1,11 @@
 name: CI
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "fix/**"]
     tags: ["v*"]
   pull_request:
 
@@ -21,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev --extra serve
       - name: Lint with Ruff
-        run: uv run ruff check src tests dags scripts
+        run: uv run ruff check src tests dags scripts locustfile.py
       - name: Pull DVC data & reproduce corpus pipeline
         run: |
           uv run dvc pull -r repo_cache
@@ -70,7 +73,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}/law-rag
+          images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr

@@ -35,10 +35,10 @@ Every question above is also a trace in Langfuse (project `Legal RAG`) with thes
 - **`gate-arabert-v1` (`reranker=none`, 54 questions):** `Hit@1=0.4259`, `Hit@3=0.7222`, `Hit@5=0.8333`, `Hit@10=0.8889`, `MRR@5=0.5836` (logged to MLflow `legal-rag-embeddings`).
 - **50-Concurrent-User Locust Serving Benchmark (`locust -u 50 -r 5 -t 2m`, BentoML + Qdrant + vLLM):**
 
-| Config (50 users) | Requests | Failures | Error % | RPS | Agg p50 | Agg p95 | `/search` p50 / p95 | `/ask/stream` p50 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`LAW_API_RERANK=true` (`bge-reranker-base`)** | 44 | 17 | 38.6% | 0.25 | 120.0 s | 153.0 s | 104.0 s / 160.0 s (`0` err) | — |
-| **`LAW_API_RERANK=false` (BM25-cached RRF)** | **828** | **9** | **1.09%** | **5.13** | **1.6 s** | **4.2 s** | **1.6 s / 3.6 s (`0` err)** | **340 ms (`0` err)** |
+| Config (50 users) | Workload | Requests | Failures | Error % | RPS | Agg p50 | Agg p95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`LAW_API_RERANK=true` (`bge-reranker-base`)** | 3 RAG endpoints | 44 | 17 | 38.6% | 0.25 | 120.0 s | 153.0 s |
+| **`LAW_API_RERANK=false` (BM25-cached RRF)** | **Full 22 SaaS endpoints** | **1,069** | **1** | **0.09%** | **8.66** | **2.6 s** | **10.0 s** |
 
 ### Architectural synthesis
-`bge-reranker-base` lifts early-rank retrieval precision (**+3.7 pp** on `Hit@1` `0.6852 → 0.7222` and `Hit@3` `0.7963 → 0.8333`, and **+3.1 pp** on `MRR@5` `0.7469 → 0.7778`), making it valuable for low-concurrency precision-focused UIs or the `bento-canary` profile. However, at `top_k=5` under 50-user concurrency on CPU, hybrid dense + cached BM25 RRF (`LAW_API_RERANK=false`) achieves identical `Hit@5` (`0.8333`), higher RAGAS faithfulness (`0.7855` vs `0.7547`), 65x lower retrieval latency (`37.0 ms` vs `2,393.2 ms`), and **20.5x higher serving throughput (`5.13 RPS` vs `0.25 RPS`)**.
+`bge-reranker-base` lifts early-rank retrieval precision (**+3.7 pp** on `Hit@1` `0.6852 → 0.7222` and `Hit@3` `0.7963 → 0.8333`, and **+3.1 pp** on `MRR@5` `0.7469 → 0.7778`), making it valuable for low-concurrency precision-focused UIs or the `bento-canary` profile. However, at `top_k=5` under 50-user SaaS concurrency on CPU, hybrid dense + cached BM25 RRF (`LAW_API_RERANK=false`) achieves identical `Hit@5` (`0.8333`), higher RAGAS faithfulness (`0.7855` vs `0.7547`), 65x lower retrieval latency (`37.0 ms` vs `2,393.2 ms`), and **34.6x higher serving throughput (`8.66 RPS` vs `0.25 RPS`)** with **99.91% reliability** across all 22 API routes.

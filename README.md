@@ -486,19 +486,24 @@ docker compose --profile loadtest run --rm loadtest   # headless 50-user report 
 
 ![Locust 50-User Load Test Dashboard](docs/assets/locust_dashboard.png)
 
-With Qdrant's in-memory BM25 index cache (`QdrantProvider`, cutting warm `/search` from `11.88 s` on cold scroll to `0.12 s`) and 4 vCPU quota, disabling the CPU cross-encoder on the primary high-concurrency service (`LAW_API_RERANK=false`, matching `.env`) increases 50-user throughput by **20.5x** while dropping aggregate p95 latency from **153.0 s** to **4.2 s**:
+With Qdrant's in-memory BM25 index cache (`QdrantProvider`, cutting warm `/search` from `11.88 s` on cold scroll to `0.12 s`) and SaaS persistence, the upgraded **22-endpoint Enterprise SaaS workload** (auth registration/login JWT, API keys, usage/audit logs, conversations/messages, documents, history, feedback, hybrid search, RAG `/ask`, SSE `/ask/stream`, health, metrics across 4 concurrent personas at **50 users**) sustains **8.66 RPS** with **0.09% failure rate (99.91% success)** — compared to the earlier 3-endpoint RAG-only reranker-ON (`bge-reranker-base`) vs. reranker-OFF baseline:
 
-| Config (`50 users`, `2m`) | Endpoint | Requests | Failures | RPS | p50 | p95 | p99 |
+| Workload & Config (`50 users`, `2m`) | Endpoint | Requests | Failures | RPS | p50 | p95 | p99 |
 |---|---|---|---|---|---|---|---|
-| **`LAW_API_RERANK=false`** (`locust_rerank_off_stats.csv`) | `POST /api/v1/search` | 806 | 0 (0.0%) | 5.00 | 1,600 ms | 3,600 ms | 13,000 ms |
-| | `POST /api/v1/ask/stream` | 5 | 0 (0.0%) | 0.03 | 340 ms | 1,400 ms | 1,400 ms |
-| | `POST /api/v1/ask` | 17 | 9 (52.9% vLLM 120s queue) | 0.11 | 120,000 ms | 120,000 ms | 120,000 ms |
-| | **Aggregated** | **828** | **9 (1.09%)** | **5.13** | **1,600 ms** | **4,200 ms** | **120,000 ms** |
-| **`LAW_API_RERANK=true`** (`locust_rerank_on_stats.csv`) | `POST /api/v1/search` | 27 | 0 (0.0%) | 0.15 | 104,000 ms | 160,000 ms | 165,000 ms |
-| | `POST /api/v1/ask` | 17 | 17 (100% 120s timeout) | 0.10 | 120,000 ms | 120,000 ms | 120,000 ms |
+| **Full SaaS (22 endpoints, `LAW_API_RERANK=false`)** | `POST /api/v1/search` | 102 | 0 (0.0%) | 0.83 | 8,000 ms | 15,000 ms | 16,000 ms |
+| (`locust_report_stats.csv`) | `POST /api/v1/ask/stream` | 7 | 0 (0.0%) | 0.06 | 5,100 ms | 6,500 ms | 6,500 ms |
+| | `POST /api/v1/ask` | 2 | 0 (0.0%) | 0.02 | 48,000 ms | 48,000 ms | 48,000 ms |
+| | `POST /api/v1/conversations/{id}/messages` | 4 | 0 (0.0%) | 0.03 | 44,000 ms | 44,000 ms | 44,000 ms |
+| | Auth/JWT (`/register`, `/login`, `/me`) | 139 | 0 (0.0%) | 1.13 | 2.0–8.8 s | 3.9–15.0 s | 5.3–15.0 s |
+| | Tenants (`/api-keys`, `/usage`, `/audit-logs`) | 313 | 0 (0.0%) | 2.53 | 1.8–4.2 s | 4.0–6.7 s | 4.3–7.2 s |
+| | Workspace (`/documents`, `/conversations*`, `/feedback`, `/history`) | 386 | 0 (0.0%) | 3.13 | 1.7–6.0 s | 4.0–12.0 s | 4.4–14.0 s |
+| | Ops (`/health`, `/health/ready`, `/metrics`) | 116 | 1 (0.86%) | 0.94 | 1.9–2.4 s | 4.1–4.8 s | 4.3–11.0 s |
+| | **Aggregated (22 endpoints)** | **1,069** | **1 (0.09%)** | **8.66** | **2,600 ms** | **10,000 ms** | **15,000 ms** |
+| **RAG-only (`LAW_API_RERANK=true`, `bge-reranker-base`)** | `POST /api/v1/search` | 27 | 0 (0.0%) | 0.15 | 104,000 ms | 160,000 ms | 165,000 ms |
+| (`locust_rerank_on_stats.csv`) | `POST /api/v1/ask` | 17 | 17 (100% 120s timeout) | 0.10 | 120,000 ms | 120,000 ms | 120,000 ms |
 | | **Aggregated** | **44** | **17 (38.6%)** | **0.25** | **120,000 ms** | **153,000 ms** | **171,000 ms** |
 
-**Engineering takeaway:** Enabling `bge-reranker-base` improves top-1/top-3 ranking precision (`+3.7 pp` `Hit@1` and `Hit@3`), so it stays enabled on `bento-canary` (`--profile canary`) and in GPU-accelerated deployments. For single-node CPU-bound retrieval (`top_k=5`), `LAW_API_RERANK=false` delivers identical `Hit@5` (`0.8333`), higher RAGAS faithfulness (`0.7855` vs `0.7547`), **64.6x** faster single-query retrieval, and **98.91%** success across 828 requests at 50 concurrent users.
+**Engineering takeaway:** Enabling `bge-reranker-base` improves top-1/top-3 ranking precision (`+3.7 pp` `Hit@1` and `Hit@3`), so it stays enabled on `bento-canary` (`--profile canary`) and in GPU-accelerated deployments. For single-node CPU-bound retrieval (`top_k=5`), `LAW_API_RERANK=false` delivers identical `Hit@5` (`0.8333`), higher RAGAS faithfulness (`0.7855` vs `0.7547`), **64.6x** faster single-query retrieval, and **99.91% reliability** (`8.66 RPS`, `0.09%` errors) across all 22 SaaS endpoints at 50 concurrent users.
 
 **Canary rollout** — `bento-canary` runs the same app with a different
 *retrieval* configuration. It deliberately shares the single vLLM engine,

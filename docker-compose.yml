@@ -392,6 +392,7 @@ services:
       LAW_API_HYBRID_SEARCH: ${LAW_API_HYBRID_SEARCH:-true}
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
+      LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
       LAW_API_RERANK: ${LAW_API_RERANK:-true}
       LAW_API_RERANKER: bge-reranker-base
       LAW_API_RERANK_CANDIDATES: "10"
@@ -498,6 +499,7 @@ services:
       LAW_API_HYBRID_SEARCH: ${LAW_API_HYBRID_SEARCH:-true}
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
+      LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
       LAW_API_RERANK: ${LAW_API_RERANK:-true}
       LAW_API_RERANKER: bge-reranker-base
       LAW_API_RERANK_CANDIDATES: "10"
