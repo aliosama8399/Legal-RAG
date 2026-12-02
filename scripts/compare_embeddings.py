@@ -15,7 +15,10 @@ import time
 from pathlib import Path
 
 from law_api.config import settings
-from law_api.stores.embeddings.EmbeddingProviderFactory import EMBEDDING_MODELS, EmbeddingProviderFactory
+from law_api.stores.embeddings.EmbeddingProviderFactory import (
+    EMBEDDING_MODELS,
+    EmbeddingProviderFactory,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CHUNKS = PROJECT_ROOT / "src" / "data" / "processed" / "law_chunks.jsonl"

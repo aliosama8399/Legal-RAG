@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +38,13 @@ from law_api.stores.llm.LLMProviderFactory import LLMProviderFactory
 from law_api.stores.llm.providers.OpenAIProvider import _resolve_openai_compat_key
 
 from .dataset import DATASET_PATH, _load_jsonl
-from .retrieval_eval import DEFAULT_CHUNKS, _build_index
+from .retrieval_eval import (
+    DEFAULT_CHUNKS,
+    _build_index,
+    _get_reranker,
+    _LexicalBM25Index,
+    hybrid_retrieve,
+)
 
 SYSTEM_PROMPT = (
     "You are a legal research assistant. Answer only using the provided "
@@ -95,6 +102,8 @@ async def _run_pipeline(
     top_k: int,
     concurrency: int = 8,
     langfuse_client=None,
+    reranker_name: str | None = None,
+    rerank_candidates: int = 10,
 ) -> list[dict]:
     """Retrieval + generation over the dataset; returns ragas sample rows.
 
@@ -107,7 +116,7 @@ async def _run_pipeline(
     collection_name = "ragas_eval"
     if settings.qdrant_url and model_name == settings.embedding_name:
         try:
-            live_client = AsyncQdrantClient(url=settings.qdrant_url, check_compatibility=False)
+            live_client = AsyncQdrantClient(url=settings.qdrant_url, check_compatibility=False, timeout=120)
             coll = await live_client.get_collection(collection_name=settings.qdrant_collection)
             if coll.points_count > 0:
                 client = live_client
@@ -119,6 +128,11 @@ async def _run_pipeline(
     else:
         client, _ = await _build_index(chunks, model_name, collection_name)
     provider = EmbeddingProviderFactory.create(model_name)
+    await provider.warmup()
+    reranker = _get_reranker(reranker_name) if reranker_name else None
+    if reranker is not None:
+        await reranker.warmup()
+    bm25_index = _LexicalBM25Index(chunks) if chunks else None
     generation_llm = LLMProviderFactory.create(
         settings.eval_generation_provider,
         settings.eval_generation_model,
@@ -140,13 +154,20 @@ async def _run_pipeline(
         trace_id = ""
         async with gate:
             query_vector = (await provider.encode([question]))[0]
-            response = await client.query_points(
-                collection_name=collection_name, query=query_vector, limit=top_k
+            retrieved = await hybrid_retrieve(
+                client,
+                collection_name,
+                query_vector,
+                question,
+                top_k,
+                bm25_index=bm25_index,
+                reranker=reranker,
+                rerank_candidates=rerank_candidates,
             )
-            contexts = [_bilingual_chunk_text(point.payload) for point in response.points]
+            contexts = [_bilingual_chunk_text(payload) for payload in retrieved]
             context = "\n\n".join(
-                f"[{point.payload.get('citation', 'Egyptian Civil Code')}] {ctx}"
-                for point, ctx in zip(response.points, contexts, strict=True)
+                f"[{payload.get('citation', 'Egyptian Civil Code')}] {ctx}"
+                for payload, ctx in zip(retrieved, contexts, strict=True)
             )
             prompt = f"Articles:\n{context}\n\nQuestion: {question}\nAnswer:"
             # One trace per question, opened BEFORE the generation call so it is
@@ -173,8 +194,8 @@ async def _run_pipeline(
                         retriever.update(
                             output={
                                 "sources": [
-                                    point.payload.get("citation", "")
-                                    for point in response.points
+                                    payload.get("citation", "")
+                                    for payload in retrieved
                                 ],
                                 "returned": len(contexts),
                             }
@@ -279,7 +300,12 @@ def _judge_llm():
                 ]
                 return LLMResult(generations=[[Generation(text=t) for t in texts]])
 
-            return asyncio.run(_run_batch())
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(_run_batch())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run, _run_batch()).result()
 
         async def agenerate_text(
             self,
@@ -449,7 +475,7 @@ def run_ragas_eval(
         # Two judge requests at a time, not eight. The judge is the same eager
         # vLLM engine as generation (~15-20 tok/s), so eight concurrent requests
         # starve each other and every one of them can blow a 300 s timeout.
-        run_config=RunConfig(max_workers=2, timeout=900),
+        run_config=RunConfig(max_workers=8, timeout=900),
         raise_exceptions=False,
     )
     per_sample = [{str(k): v for k, v in sample.items()} for sample in result.scores]
@@ -554,6 +580,7 @@ def main() -> int:
     parser.add_argument("--chunks", type=Path, default=DEFAULT_CHUNKS)
     parser.add_argument("--model", default=None, help="Embedding model for retrieval (default: settings.embedding_name)")
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--reranker", default=None, help="Optional cross-encoder reranker name (e.g. bge-reranker-base)")
     parser.add_argument("--limit", type=int, default=0, help="Only evaluate the first N questions (quick test)")
     parser.add_argument(
         "--metrics",
@@ -588,7 +615,14 @@ def main() -> int:
     if client is None:
         print("langfuse off - scores will only go to MLflow")
     rows = asyncio.run(
-        _run_pipeline(dataset, chunks, model_name, args.top_k, langfuse_client=client)
+        _run_pipeline(
+            dataset,
+            chunks,
+            model_name,
+            args.top_k,
+            langfuse_client=client,
+            reranker_name=args.reranker,
+        )
     )
     if not rows:
         parser.error("Pipeline produced no answers — are the vLLM servers running?")
@@ -598,6 +632,7 @@ def main() -> int:
         "judge_model": settings.eval_judge_model,
         "embedding_model": model_name,
         "top_k": args.top_k,
+        "reranker": args.reranker or "none",
         "questions": len(rows),
     }
     scores = run_ragas_eval(rows, params, client=client, metric_names=args.metrics)

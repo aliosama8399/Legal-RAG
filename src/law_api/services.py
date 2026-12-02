@@ -445,9 +445,10 @@ class RAGQueryService:
                 logger.debug("Lexical search skipped due to error: %s", err)
 
         if self.reranker and len(candidates) > 1:
-            documents = [_bilingual_chunk_text(chunk) for chunk in candidates]
+            pool = candidates[: max(limit, self.rerank_candidates)]
+            documents = [_bilingual_chunk_text(chunk) for chunk in pool]
             scores = await self.reranker.rerank(question, documents)
-            candidates = _fuse_rerank_rrf(candidates, scores)
+            candidates = _fuse_rerank_rrf(pool, scores)
 
         top_results = candidates[:limit]
         if _is_out_of_scope_query(

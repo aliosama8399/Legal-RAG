@@ -1,10 +1,14 @@
+import asyncio
 import math
+import os
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from ..VectorDBInterface import VectorDBInterface
 
@@ -176,10 +180,23 @@ class QdrantProvider(VectorDBInterface):
             path.mkdir(parents=True, exist_ok=True)
             self.client = AsyncQdrantClient(path=str(path))
         else:
-            self.client = AsyncQdrantClient(url=url, timeout=10)
+            self.client = AsyncQdrantClient(url=url, timeout=int(os.getenv("LAW_API_QDRANT_TIMEOUT", "60")))
         self.collection = collection
         self.chat_history_collection = f"{collection}_chat_history"
         self.pending: dict[int, tuple[str, list[dict]]] = {}
+        self._collection_ready: bool = False
+        self._bm25_cache: dict[
+            tuple[str, int | None],
+            tuple[
+                float,
+                int,
+                float,
+                dict[str, int],
+                list[tuple[dict, dict[str, int], int, set[str], set[str]]],
+            ],
+        ] = {}
+        self._bm25_cache_ttl: float = 600.0
+        self._bm25_lock = asyncio.Lock()
         self.next_document_id: int = 1
         self.next_chat_id: int = 1
 
@@ -269,6 +286,8 @@ class QdrantProvider(VectorDBInterface):
             await self.client.upsert(
                 collection_name=self.collection, points=points[idx : idx + batch_size]
             )
+        self._collection_ready = True
+        self._bm25_cache.clear()
 
     async def save_document(
         self,
@@ -327,20 +346,36 @@ class QdrantProvider(VectorDBInterface):
         )
         return len(embeddings), dimension
 
+    async def _has_collection(self) -> bool:
+        if self._collection_ready:
+            return True
+        exists = await self.client.collection_exists(self.collection)
+        if exists:
+            self._collection_ready = True
+        return exists
+
     async def search(self, document_id, query_vector, top_k, tenant_id: str = "org_default"):
-        if not await self.client.collection_exists(self.collection):
+        if not await self._has_collection():
             raise ValueError(
                 f"Document {document_id} was not found"
                 if document_id is not None
                 else "No relevant chunks were found"
             )
         query_filter = _tenant_doc_filter(tenant_id, document_id)
-        response = await self.client.query_points(
-            collection_name=self.collection,
-            query=query_vector,
-            query_filter=query_filter,
-            limit=top_k,
-        )
+        try:
+            response = await self.client.query_points(
+                collection_name=self.collection,
+                query=query_vector,
+                query_filter=query_filter,
+                limit=top_k,
+            )
+        except ResponseHandlingException:
+            response = await self.client.query_points(
+                collection_name=self.collection,
+                query=query_vector,
+                query_filter=query_filter,
+                limit=top_k,
+            )
         hits = response.points
         if not hits:
             message = (
@@ -351,6 +386,36 @@ class QdrantProvider(VectorDBInterface):
             raise ValueError(message)
         return [{**hit.payload, "score": hit.score} for hit in hits]
 
+    @staticmethod
+    def _build_bm25_entries(points: list) -> tuple[
+        int,
+        float,
+        dict[str, int],
+        list[tuple[dict, dict[str, int], int, set[str], set[str]]],
+    ]:
+        df: dict[str, int] = {}
+        entries: list[tuple[dict, dict[str, int], int, set[str], set[str]]] = []
+        total_dl = 0
+        for pt in points:
+            payload = pt.payload or {}
+            text = _bilingual_searchable_text(payload)
+            toks = _tokenize(text)
+            dl = len(toks)
+            total_dl += dl
+            tf_map: dict[str, int] = {}
+            for tok in toks:
+                tf_map[tok] = tf_map.get(tok, 0) + 1
+            for tok in tf_map:
+                df[tok] = df.get(tok, 0) + 1
+            opening_en = set(_tokenize((payload.get("text_en") or "")[:140]))
+            opening_ar = set(
+                _tokenize((payload.get("text_ar") or payload.get("chunk_text") or "")[:140])
+            )
+            entries.append((payload, tf_map, dl, opening_en, opening_ar))
+        n_docs = len(entries)
+        avg_dl = total_dl / max(1, n_docs)
+        return n_docs, avg_dl, df, entries
+
     async def lexical_search(
         self,
         document_id: int | None,
@@ -358,44 +423,52 @@ class QdrantProvider(VectorDBInterface):
         top_k: int,
         tenant_id: str = "org_default",
     ) -> list[dict]:
-        """BM25 + exact article-number matching over tenant-scoped chunks."""
-        if not await self.client.collection_exists(self.collection):
+        """BM25 + exact article-number matching over tenant-scoped chunks (cached in memory)."""
+        if not await self._has_collection():
             return []
         query_tokens = _tokenize(query_text)
-        if not query_tokens:
-            return []
         explicit_articles = {int(m) for m in _ARTICLE_QUERY_RE.findall(query_text)}
-        query_filter = _tenant_doc_filter(tenant_id, document_id)
-        points, _ = await self.client.scroll(
-            collection_name=self.collection,
-            scroll_filter=query_filter,
-            limit=2500,
-            with_payload=True,
-        )
-        if not points:
+        if not query_tokens and not explicit_articles:
             return []
 
-        docs_tokens = []
-        df: dict[str, int] = {}
-        for pt in points:
-            payload = pt.payload or {}
-            text = _bilingual_searchable_text(payload)
-            toks = _tokenize(text)
-            docs_tokens.append((payload, toks))
-            for tok in set(toks):
-                df[tok] = df.get(tok, 0) + 1
+        cache_key = (tenant_id, document_id)
+        now = time.monotonic()
+        cached = self._bm25_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < self._bm25_cache_ttl:
+            _, n_docs, avg_dl, df, entries = cached
+        else:
+            async with self._bm25_lock:
+                now = time.monotonic()
+                cached = self._bm25_cache.get(cache_key)
+                if cached is not None and (now - cached[0]) < self._bm25_cache_ttl:
+                    _, n_docs, avg_dl, df, entries = cached
+                else:
+                    query_filter = _tenant_doc_filter(tenant_id, document_id)
+                    try:
+                        points, _ = await self.client.scroll(
+                            collection_name=self.collection,
+                            scroll_filter=query_filter,
+                            limit=2500,
+                            with_payload=True,
+                        )
+                    except ResponseHandlingException:
+                        points, _ = await self.client.scroll(
+                            collection_name=self.collection,
+                            scroll_filter=query_filter,
+                            limit=2500,
+                            with_payload=True,
+                        )
+                    if not points:
+                        return []
+                    n_docs, avg_dl, df, entries = await asyncio.to_thread(
+                        self._build_bm25_entries, points
+                    )
+                    self._bm25_cache[cache_key] = (time.monotonic(), n_docs, avg_dl, df, entries)
 
-        n_docs = len(docs_tokens)
-        avg_dl = sum(len(t) for _, t in docs_tokens) / max(1, n_docs)
         k1, b = 1.2, 0.75
         unique_query_terms = set(query_tokens)
-
         scored: list[tuple[float, dict]] = []
-        for payload, toks in docs_tokens:
-            dl = len(toks)
-            tf_map: dict[str, int] = {}
-            for tok in toks:
-                tf_map[tok] = tf_map.get(tok, 0) + 1
+        for payload, tf_map, dl, opening_en, opening_ar in entries:
             bm25 = 0.0
             for q in query_tokens:
                 freq = tf_map.get(q, 0)
@@ -403,13 +476,12 @@ class QdrantProvider(VectorDBInterface):
                     continue
                 idf = math.log(1.0 + (n_docs - df.get(q, 0) + 0.5) / (df.get(q, 0) + 0.5))
                 bm25 += idf * (freq * (k1 + 1.0)) / (freq + k1 * (1.0 - b + b * dl / max(1.0, avg_dl)))
-            if bm25 > 0.0 and len(unique_query_terms) >= 2:
-                opening_en = set(_tokenize((payload.get("text_en") or "")[:140]))
-                opening_ar = set(
-                    _tokenize((payload.get("text_ar") or payload.get("chunk_text") or "")[:140])
-                )
-                if unique_query_terms <= opening_en or unique_query_terms <= opening_ar:
-                    bm25 += 4.0
+            if (
+                bm25 > 0.0
+                and len(unique_query_terms) >= 2
+                and (unique_query_terms <= opening_en or unique_query_terms <= opening_ar)
+            ):
+                bm25 += 4.0
             if explicit_articles and payload.get("article_number") in explicit_articles:
                 bm25 += 25.0
             if bm25 > 0.0:
@@ -466,6 +538,8 @@ class QdrantProvider(VectorDBInterface):
             collection_name=self.collection,
             points_selector=models.FilterSelector(filter=doc_filter),
         )
+        self._collection_ready = False
+        self._bm25_cache.clear()
         return True
 
     async def _ensure_chat_history_collection(self, dimension: int) -> None:

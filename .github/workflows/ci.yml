@@ -3,10 +3,15 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
-  backend:
+  lint-test-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,13 +21,20 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev --extra serve
       - name: Lint with Ruff
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests dags scripts
+      - name: Pull DVC data & reproduce corpus pipeline
+        run: |
+          uv run dvc pull -r repo_cache
+          uv run dvc repro
       - name: Run pytest suite
         run: uv run pytest -q
-      - name: Validate Docker Compose config
+      - name: Enforce Ragas Faithfulness & Retrieval Quality Gate
+        run: uv run legal-rag check-gate --scores-path data/eval/latest_scores.json --min-faithfulness 0.75 --min-hit-rate 0.70
+      - name: Validate Docker Compose (GPU & CPU profiles)
         run: |
           cp .env.example .env
           docker compose config -q
+          COMPOSE_PROFILES=cpu docker compose config -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -41,3 +53,36 @@ jobs:
           npm ci
           npm run build
 
+  docker-build-push:
+    needs: [lint-test-gate, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/law-rag
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha
+      - name: Build and push BentoML serving image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.bento
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

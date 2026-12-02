@@ -11,13 +11,21 @@ Run:
 
 import argparse
 import json
+import math
 from pathlib import Path
+from time import perf_counter
 
 from qdrant_client import AsyncQdrantClient, models
 
 from law_api.config import settings
-from law_api.services import _bilingual_chunk_text
+from law_api.services import _bilingual_chunk_text, _fuse_rerank_rrf, _fuse_rrf
 from law_api.stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
+from law_api.stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
+from law_api.stores.vectordb.providers.QdrantProvider import (
+    _ARTICLE_QUERY_RE,
+    _bilingual_searchable_text,
+    tokenize_content,
+)
 
 from .dataset import DATASET_PATH, _load_jsonl
 
@@ -25,16 +33,141 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHUNKS = PROJECT_ROOT / "src" / "data" / "processed" / "law_chunks.jsonl"
 
 
+class _LexicalBM25Index:
+    """In-memory bilingual BM25 index matching QdrantProvider.lexical_search scoring."""
+
+    def __init__(self, chunks: list[dict]) -> None:
+        self.docs_tokens: list[tuple[dict, list[str], set[str], set[str]]] = []
+        self.df: dict[str, int] = {}
+        for chunk in chunks:
+            toks = tokenize_content(_bilingual_searchable_text(chunk))
+            opening_en = set(tokenize_content((chunk.get("text_en") or "")[:140]))
+            opening_ar = set(
+                tokenize_content((chunk.get("text_ar") or chunk.get("chunk_text") or "")[:140])
+            )
+            self.docs_tokens.append((chunk, toks, opening_en, opening_ar))
+            for tok in set(toks):
+                self.df[tok] = self.df.get(tok, 0) + 1
+        self.n_docs = len(self.docs_tokens)
+        self.avg_dl = sum(len(t) for _, t, _, _ in self.docs_tokens) / max(1, self.n_docs)
+
+    def search(self, query: str, top_k: int = 20) -> list[dict]:
+        query_tokens = tokenize_content(query)
+        explicit_articles = {int(m) for m in _ARTICLE_QUERY_RE.findall(query or "")}
+        if not query_tokens and not explicit_articles:
+            return []
+        unique_query_terms = set(query_tokens)
+        k1, b = 1.2, 0.75
+        scored: list[tuple[float, dict]] = []
+        for chunk, toks, opening_en, opening_ar in self.docs_tokens:
+            dl = len(toks)
+            tf_map: dict[str, int] = {}
+            for tok in toks:
+                tf_map[tok] = tf_map.get(tok, 0) + 1
+            bm25 = 0.0
+            for q in query_tokens:
+                freq = tf_map.get(q, 0)
+                if freq == 0:
+                    continue
+                idf = math.log(1.0 + (self.n_docs - self.df.get(q, 0) + 0.5) / (self.df.get(q, 0) + 0.5))
+                bm25 += idf * (freq * (k1 + 1.0)) / (freq + k1 * (1.0 - b + b * dl / max(1.0, self.avg_dl)))
+            if (
+                bm25 > 0.0
+                and len(unique_query_terms) >= 2
+                and (unique_query_terms <= opening_en or unique_query_terms <= opening_ar)
+            ):
+                bm25 += 4.0
+            if explicit_articles and int(chunk.get("article_number", -1)) in explicit_articles:
+                bm25 += 25.0
+            if bm25 > 0.0:
+                scored.append(
+                    (
+                        bm25,
+                        {
+                            **chunk,
+                            "document_id": int(chunk.get("document_id") or 1),
+                            "score": round(bm25, 6),
+                        },
+                    )
+                )
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:top_k]]
+
+
+_RERANKER_CACHE: dict[str, object] = {}
+
+
+def _get_reranker(name: str):
+    if name not in _RERANKER_CACHE:
+        _RERANKER_CACHE[name] = RerankerProviderFactory.create(name)
+    return _RERANKER_CACHE[name]
+
+
+async def hybrid_retrieve(
+    client: AsyncQdrantClient,
+    collection_name: str,
+    query_vector: list[float],
+    question: str,
+    top_k: int,
+    *,
+    bm25_index: _LexicalBM25Index | None = None,
+    reranker=None,
+    rerank_candidates: int = 10,
+) -> list[dict]:
+    """Retrieve deduplicated dense hits, fuse with BM25 lexical hits via RRF, and optionally rerank."""
+    fetch_limit = max(top_k * 3, rerank_candidates * 2, 20)
+    response = await client.query_points(
+        collection_name=collection_name, query=query_vector, limit=fetch_limit
+    )
+    dense_hits: list[dict] = []
+    seen_chunks: set[str] = set()
+    for point in response.points:
+        payload = dict(point.payload or {})
+        cid = str(payload.get("chunk_id") or f"{payload.get('article_number', '')}:{payload.get('chunk_number', '')}")
+        if cid in seen_chunks:
+            continue
+        seen_chunks.add(cid)
+        dense_hits.append(
+            {
+                **payload,
+                "chunk_id": cid,
+                "document_id": int(payload.get("document_id") or 1),
+                "score": float(getattr(point, "score", 0.0) or 0.0),
+            }
+        )
+
+    candidates = dense_hits
+    if bm25_index is not None:
+        lexical_hits = bm25_index.search(question, top_k=max(top_k * 4, rerank_candidates * 2, 20))
+        if lexical_hits:
+            candidates = _fuse_rrf(dense_hits, lexical_hits, question=question)
+
+    if reranker is not None and len(candidates) > 1:
+        pool = candidates[: max(top_k, rerank_candidates)]
+        docs = [_bilingual_chunk_text(chunk) for chunk in pool]
+        scores = await reranker.rerank(question, docs)
+        candidates = _fuse_rerank_rrf(pool, scores)
+
+    return candidates[:top_k]
+
+
+# Embeddings are reused across top_k sweeps for the same model/corpus.
+_VECTOR_CACHE: dict[tuple[str, int], list[list[float]]] = {}
+
+
 async def _build_index(chunks: list[dict], model_name: str, collection: str) -> tuple[AsyncQdrantClient, int]:
     """Embed all chunks with the candidate model into a temp in-memory collection."""
     from uuid import NAMESPACE_URL, uuid5
 
-    provider = EmbeddingProviderFactory.create(model_name)
-    texts = [_bilingual_chunk_text(chunk) for chunk in chunks]
-    vectors: list[list[float]] = []
-    batch = 64
-    for start in range(0, len(texts), batch):
-        vectors.extend(await provider.encode(texts[start : start + batch]))
+    cache_key = (model_name, len(chunks))
+    vectors: list[list[float]] = _VECTOR_CACHE.get(cache_key, [])
+    if not vectors:
+        provider = EmbeddingProviderFactory.create(model_name)
+        texts = [_bilingual_chunk_text(chunk) for chunk in chunks]
+        batch = 64
+        for start in range(0, len(texts), batch):
+            vectors.extend(await provider.encode(texts[start : start + batch]))
+        _VECTOR_CACHE[cache_key] = vectors
     dimension = len(vectors[0]) if vectors else 0
     if not dimension:
         raise ValueError("Embedding produced an empty vector set")
@@ -76,8 +209,12 @@ async def evaluate_config(
     model_name: str,
     top_k: int,
     collection: str = "retrieval_eval",
+    *,
+    hybrid: bool = True,
+    reranker_name: str | None = None,
+    rerank_candidates: int = 10,
 ) -> dict:
-    """Evaluate one (embedding model, top_k) configuration."""
+    """Evaluate one (embedding model, top_k, optional reranker) configuration."""
     target_collection = collection
     if settings.qdrant_url and (model_name == settings.embedding_name or collection in (settings.qdrant_collection, "law_chunks")):
         try:
@@ -95,27 +232,54 @@ async def evaluate_config(
         client, dimension = await _build_index(chunks, model_name, collection)
     try:
         provider = EmbeddingProviderFactory.create(model_name)
+        await provider.warmup()
+        reranker = _get_reranker(reranker_name) if reranker_name else None
+        if reranker is not None:
+            await reranker.warmup()
+
         questions = [item["question"] for item in dataset]
         query_vectors = []
         batch = 32
         for start in range(0, len(questions), batch):
             query_vectors.extend(await provider.encode(questions[start : start + batch]))
 
+        bm25_index = _LexicalBM25Index(chunks) if hybrid and chunks else None
         ranks: list[int] = []
+        query_latencies_ms: list[float] = []
         for item, query_vector in zip(dataset, query_vectors, strict=True):
             gold = int(item["ground_truth_article"])
-            response = await client.query_points(
-                collection_name=target_collection, query=query_vector, limit=top_k
+            t0 = perf_counter()
+            hits = await hybrid_retrieve(
+                client,
+                target_collection,
+                query_vector,
+                item["question"],
+                top_k,
+                bm25_index=bm25_index,
+                reranker=reranker,
+                rerank_candidates=rerank_candidates,
             )
+            query_latencies_ms.append((perf_counter() - t0) * 1000.0)
             rank = 0
-            for position, point in enumerate(response.points, start=1):
-                if int(point.payload.get("article_number", -1)) == gold:
+            for position, payload in enumerate(hits, start=1):
+                if int(payload.get("article_number", -1)) == gold:
                     rank = position
                     break
             ranks.append(rank)
         metrics = _retrieval_metrics(ranks, top_k, len(dataset))
+        sorted_lat = sorted(query_latencies_ms)
+        p95_idx = min(len(sorted_lat) - 1, max(0, math.ceil(0.95 * len(sorted_lat)) - 1))
+        metrics["top_k"] = top_k
         metrics["embedding_model"] = model_name
         metrics["embedding_dimension"] = dimension
+        metrics["hybrid"] = hybrid
+        metrics["rerank"] = bool(reranker_name)
+        metrics["reranker"] = reranker_name or "none"
+        metrics["avg_query_ms"] = round(sum(query_latencies_ms) / max(1, len(query_latencies_ms)), 2)
+        metrics["p95_query_ms"] = round(sorted_lat[p95_idx], 2) if sorted_lat else 0.0
+        if hybrid and top_k == 5:
+            metrics["hybrid_hit_at_5"] = metrics["hit_rate@5"]
+            metrics["hybrid_mrr_at_5"] = metrics["mrr@5"]
         return metrics
     finally:
         await client.close()
@@ -127,14 +291,25 @@ def _log_mlflow(metrics: dict, extra_params: dict | None = None) -> None:
 
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         mlflow.set_experiment(settings.mlflow_experiment)
-        with mlflow.start_run(run_name=f"retrieval-{metrics['embedding_model']}"):
+        reranker_tag = metrics.get("reranker", "none")
+        run_name = f"retrieval-{metrics['embedding_model']}-{reranker_tag}-k{metrics.get('top_k', '')}"
+        with mlflow.start_run(run_name=run_name):
             mlflow.set_tag("eval_phase", "retrieval")
-            params = {"embedding_model": metrics["embedding_model"], "top_k": metrics.get("top_k", "")}
+            params = {
+                "embedding_model": metrics["embedding_model"],
+                "top_k": metrics.get("top_k", ""),
+                "rerank": str(metrics.get("rerank", False)).lower(),
+                "reranker": reranker_tag,
+            }
             if extra_params:
                 params.update(extra_params)
             mlflow.log_params(params)
             mlflow.log_metrics(
-                {key: value for key, value in metrics.items() if isinstance(value, int | float)}
+                {
+                    key.replace("@", "_at_"): float(value)
+                    for key, value in metrics.items()
+                    if isinstance(value, int | float) and not isinstance(value, bool)
+                }
             )
     except Exception as error:
         print(f"mlflow logging failed (best-effort): {error}")

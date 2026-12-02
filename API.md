@@ -53,10 +53,76 @@ curl.exe -X POST http://127.0.0.1:8000/api/v1/documents/1/embed
 This endpoint loads the selected embedding model, embeds the pending chunks,
 stores vectors, and creates the MLflow run.
 
+## Query, Streaming & Retrieval Endpoints
+
+### `POST /api/v1/ask` (Hybrid RAG + Citations + Optional Live Eval)
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/ask \
+  -H "Content-Type: application/json" \
+  -d '{
+    "question": "What does Article 147 say about contracts?",
+    "top_k": 5,
+    "evaluate": true,
+    "expected_article": 147
+  }'
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "answer": "Under Egyptian Civil Code, Article 147, the contract makes the law of the parties...",
+  "sources": [
+    {
+      "citation": "Egyptian Civil Code, Article 147",
+      "article_number": 147,
+      "source_page": 24,
+      "score": 0.9124,
+      "chunk_text": "..."
+    }
+  ],
+  "trace_id": "a1b2c3d4...",
+  "pii_redacted": 0,
+  "live_eval": {
+    "hit_at_k": 1.0,
+    "reciprocal_rank": 1.0,
+    "faithfulness": 0.92,
+    "answer_relevancy": 0.89
+  }
+}
+```
+
+### `POST /api/v1/ask/stream` (Server-Sent Events)
+
+Streams progressive SSE JSON events (`sources` -> `token` -> optional `eval` -> `done`):
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/api/v1/ask/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What are the grounds for contract nullity?", "top_k": 5}'
+```
+
+### `POST /api/v1/search` (Retrieval-Only Hybrid Search)
+
+Returns the top-k RRF + cross-encoder reranked chunks without invoking generation:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"question": "binding force of contracts", "top_k": 5}'
+```
+
+### `GET /api/v1/health` & `GET /api/v1/metrics`
+
+- `GET /api/v1/health` — Returns component readiness (`storage`, `embedder`, `llm`, `reranker`).
+- `GET /api/v1/metrics` — Exposes Prometheus text metrics (`rag_requests_total`, `rag_ask_latency_seconds`, `rag_first_token_latency_seconds`, `rag_llm_tokens_total`, `rag_ragas_metric`, `rag_embedding_drift_delta`) with `X-Eval-Bridge` status header.
+
+---
+
 ## Provider and embedding comparisons
 
-PostgreSQL is now the selected storage provider. Put the connection string in
-`.env`:
+Qdrant (`qdrant`) is the default vector database for production Compose runs (with `postgresql` / `pgvector` available via `--profile datastores`). To switch storage providers in `.env`:
 
 ```powershell
 $env:LAW_API_STORAGE_PROVIDER = "postgresql"

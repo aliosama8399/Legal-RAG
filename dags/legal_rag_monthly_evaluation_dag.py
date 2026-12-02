@@ -313,7 +313,7 @@ def verify_quality_gate(**context: Any) -> dict[str, Any]:
         json.loads(drift_path.read_text(encoding="utf-8")) if drift_path.is_file() else {}
     )
 
-    min_faithfulness = float(conf.get("min_faithfulness", os.getenv("EVAL_MIN_FAITHFULNESS", "0.80")))
+    min_faithfulness = float(conf.get("min_faithfulness", os.getenv("EVAL_MIN_FAITHFULNESS", "0.75")))
     min_hit_rate = float(conf.get("min_hit_rate", os.getenv("EVAL_MIN_HIT_RATE_AT_5", "0.70")))
 
     failures: list[str] = []

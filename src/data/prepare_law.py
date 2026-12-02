@@ -1,8 +1,8 @@
 """Extract bilingual law articles and citation-preserving chunks.
 
-This file is intentionally self-contained. It does not import the legacy
-``legal_rag.ingest`` pipeline. ``pdfplumber`` is used because word coordinates
-are required to separate the English left column from the Arabic right column.
+This file is intentionally self-contained for the ``law_api`` ingestion
+pipeline. ``pdfplumber`` is used because word coordinates are required to separate
+the English left column from the Arabic right column.
 """
 
 from __future__ import annotations

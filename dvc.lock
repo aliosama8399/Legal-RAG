@@ -6,8 +6,8 @@ stages:
     deps:
     - path: src/data/prepare_law.py
       hash: md5
-      md5: ed46401e4d3420adf1794d5f1e60691a
-      size: 12790
+      md5: 0386a6a1fdec9ccc51a348edd5520d26
+      size: 12768
     - path: src/data/raw/egyptian_civil_code.pdf
       hash: md5
       md5: 5086ef5f16f15d856278db943e58e948

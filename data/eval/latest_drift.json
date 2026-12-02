@@ -1,0 +1,11 @@
+{
+  "model": "arabert-all-nli-triplet-matryoshka",
+  "questions": 54,
+  "mean_cosine": 0.880918,
+  "min_cosine": 0.632957,
+  "p5_cosine": 0.790602,
+  "drop_tolerance": 0.05,
+  "baseline_mean_cosine": 0.880918,
+  "delta_vs_baseline": 0.0,
+  "drift_detected": false
+}

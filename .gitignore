@@ -8,6 +8,8 @@ dist/
 .venv/
 venv/
 # Raw/generated data are tracked by DVC (the .dvc pointer files ARE committed)
+/src/data/raw/*.pdf
+!/src/data/raw/*.dvc
 data/raw/*
 !data/raw/*.dvc
 data/corpus/*
@@ -17,6 +19,8 @@ data/eval/*
 !data/eval/evaluation_report.md
 !data/eval/latest_scores.json
 !data/eval/latency_report.md
+!data/eval/embedding_baseline.json
+!data/eval/latest_drift.json
 src/data/processed/*
 storage/
 mlruns/
@@ -52,6 +56,9 @@ reports/*
 !reports/README.md
 !reports/locust_report.html
 !reports/locust_report_stats.csv
+!reports/locust_rerank_on_stats.csv
+!reports/locust_rerank_off_stats.csv
+scratch_*.log
 
 # OS
 Thumbs.db

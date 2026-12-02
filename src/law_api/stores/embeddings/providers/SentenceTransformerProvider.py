@@ -1,5 +1,6 @@
 import asyncio
 
+from ..._inference_gate import INFERENCE_GATE
 from ..EmbeddingInterface import EmbeddingInterface
 
 
@@ -37,12 +38,13 @@ class SentenceTransformerProvider(EmbeddingInterface):
 
     def _encode_batch_sync(self, texts: list[str]) -> list[list[float]]:
         model = self._ensure_model()
-        vectors = model.encode(
-            texts,
-            batch_size=32,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
+        with INFERENCE_GATE:
+            vectors = model.encode(
+                texts,
+                batch_size=32,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
         return vectors.tolist()
 
     def _encode_sync(self, texts: list[str]) -> list[list[float]]:

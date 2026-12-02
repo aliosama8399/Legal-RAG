@@ -1,5 +1,6 @@
 import asyncio
 
+from ..._inference_gate import INFERENCE_GATE
 from ..RerankerInterface import RerankerInterface
 
 
@@ -34,7 +35,8 @@ class CrossEncoderReranker(RerankerInterface):
 
     def _score(self, pairs: list[list[str]]) -> list[float]:
         model = self._ensure_model()
-        scores = model.predict(pairs)
+        with INFERENCE_GATE:
+            scores = model.predict(pairs)
         return list(scores)
 
     async def rerank(self, query: str, documents: list[str]) -> list[float]:
