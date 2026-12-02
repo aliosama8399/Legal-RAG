@@ -347,7 +347,22 @@ class DocumentIngestionService:
 
     async def list_documents(self, tenant_id: str = "org_default") -> list[dict]:
         if self.tenant_store is not None:
-            return self.tenant_store.list_documents_meta(tenant_id)
+            meta = self.tenant_store.list_documents_meta(tenant_id)
+            if meta:
+                return meta
+            storage_docs = await self.storage.list_documents(tenant_id=tenant_id)
+            for doc in storage_docs:
+                self.tenant_store.upsert_document_meta(
+                    tenant_id=tenant_id,
+                    document_id=int(doc["document_id"]),
+                    filename=doc.get("filename") or f"document-{doc['document_id']}.pdf",
+                    chunk_count=int(doc.get("chunk_count", 0)),
+                    status="ready",
+                    embedding_model=doc.get("embedding_model", ""),
+                )
+            if storage_docs:
+                return self.tenant_store.list_documents_meta(tenant_id)
+            return meta
         return await self.storage.list_documents(tenant_id=tenant_id)
 
     async def delete_document(self, document_id: int, tenant_id: str = "org_default") -> bool:
@@ -445,9 +460,10 @@ class RAGQueryService:
                 logger.debug("Lexical search skipped due to error: %s", err)
 
         if self.reranker and len(candidates) > 1:
-            documents = [_bilingual_chunk_text(chunk) for chunk in candidates]
+            pool = candidates[: max(limit, self.rerank_candidates)]
+            documents = [_bilingual_chunk_text(chunk) for chunk in pool]
             scores = await self.reranker.rerank(question, documents)
-            candidates = _fuse_rerank_rrf(candidates, scores)
+            candidates = _fuse_rerank_rrf(pool, scores)
 
         top_results = candidates[:limit]
         if _is_out_of_scope_query(

@@ -25,7 +25,9 @@ from law_api.config import settings
 from .chunk_sweep import _configs
 from .chunk_sweep import run_sweep as run_chunk_sweep
 from .dataset import DATASET_PATH, curate, generate_questions
+from .mlflow_registry import register_best_rag_config
 from .ragas_eval import METRIC_NAMES, run_ragas_eval
+from .retrieval_eval import _log_mlflow as _log_retrieval_mlflow
 from .retrieval_eval import evaluate_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +41,9 @@ def _write_report(
     chunk_results: list[dict],
     ragas_scores: dict,
     params: dict,
+    *,
+    baseline_ragas_scores: dict | None = None,
+    active_reranker: str = "none",
 ) -> Path:
     lines = [
         "# RAG Evaluation Report",
@@ -55,16 +60,36 @@ def _write_report(
     ]
 
     if retrieval_results:
-        lines += ["## Retrieval sweep (embedding models x top_k)", "", "| model | top_k | hit_rate | mrr | recall |", "|---|---|---|---|---|"]
-        for item in retrieval_results:
-            top_k = next(int(key.split("@")[1]) for key in item if key.startswith("hit_rate@"))
-            lines.append(
-                f"| {item['embedding_model']} | {top_k} | {item[f'hit_rate@{top_k}']} "
-                f"| {item[f'mrr@{top_k}']} | {item[f'recall@{top_k}']} |"
-            )
+        has_rerank = any("reranker" in item or "avg_query_ms" in item for item in retrieval_results)
+        if has_rerank:
+            lines += [
+                "## Retrieval & reranker ablation (embedding models x reranker x top_k)",
+                "",
+                "| model | reranker | top_k | hit_rate | mrr | recall | avg_ms | p95_ms |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for item in retrieval_results:
+                top_k = next(int(key.split("@")[1]) for key in item if key.startswith("hit_rate@"))
+                lines.append(
+                    f"| {item['embedding_model']} | {item.get('reranker', 'none')} | {top_k} "
+                    f"| {item[f'hit_rate@{top_k}']} | {item[f'mrr@{top_k}']} | {item[f'recall@{top_k}']} "
+                    f"| {item.get('avg_query_ms', '-')} | {item.get('p95_query_ms', '-')} |"
+                )
+        else:
+            lines += ["## Retrieval sweep (embedding models x top_k)", "", "| model | top_k | hit_rate | mrr | recall |", "|---|---|---|---|---|"]
+            for item in retrieval_results:
+                top_k = next(int(key.split("@")[1]) for key in item if key.startswith("hit_rate@"))
+                lines.append(
+                    f"| {item['embedding_model']} | {top_k} | {item[f'hit_rate@{top_k}']} "
+                    f"| {item[f'mrr@{top_k}']} | {item[f'recall@{top_k}']} |"
+                )
         best = max(retrieval_results, key=lambda i: next(v for k, v in i.items() if k.startswith("mrr@")))
         best_top_k = next(int(k.split("@")[1]) for k in best if k.startswith("hit_rate@"))
-        lines += ["", f"**Best embedding model:** `{best['embedding_model']}` (top_k={best_top_k})", ""]
+        lines += [
+            "",
+            f"**Best embedding model:** `{best['embedding_model']}` (reranker={best.get('reranker', 'none')}, top_k={best_top_k})",
+            "",
+        ]
 
     if chunk_results:
         lines += ["## Chunk size sweep", "", "| config | chunks | hit_rate | mrr | recall |", "|---|---|---|---|---|"]
@@ -77,7 +102,35 @@ def _write_report(
         best = max(chunk_results, key=lambda i: next(v for k, v in i.items() if k.startswith("mrr@")))
         lines += ["", f"**Best chunk size:** `{best['chunk_label']}`", ""]
 
-    if ragas_scores:
+    if baseline_ragas_scores and ragas_scores:
+        lines += [
+            "## Ragas generation quality comparison (reranker ablation, 54 questions)",
+            "",
+            f"| metric | reranker=none | reranker={active_reranker} | delta |",
+            "|---|---|---|---|",
+        ]
+        for name in sorted(set(baseline_ragas_scores) | set(ragas_scores)):
+            base_val = baseline_ragas_scores.get(name)
+            cur_val = ragas_scores.get(name)
+            base_s = f"{base_val:.4f}" if isinstance(base_val, int | float) else "—"
+            cur_s = f"{cur_val:.4f}" if isinstance(cur_val, int | float) else "—"
+            delta_s = (
+                f"{cur_val - base_val:+.4f}"
+                if isinstance(base_val, int | float) and isinstance(cur_val, int | float)
+                else "—"
+            )
+            lines.append(f"| {name} | {base_s} | {cur_s} | {delta_s} |")
+        lines += [
+            "",
+            (
+                "Every question above is also a trace in Langfuse (project "
+                f"`{settings.langfuse_project_name or 'Legal RAG'}`) with these scores "
+                "attached to the trace, so a regression can be traced back to the "
+                "exact retrieval and generation that produced it."
+            ),
+            "",
+        ]
+    elif ragas_scores:
         lines += [
             "## Ragas quality (generation model performance)",
             "",
@@ -117,6 +170,12 @@ def main() -> int:
     parser.add_argument("--per-article", type=int, default=2)
     parser.add_argument("--models", nargs="+", default=["gate-arabert-v1", "arabert-all-nli-triplet-matryoshka", "bge-m3"])
     parser.add_argument("--top-k", nargs="+", type=int, default=[1, 3, 5, 10])
+    parser.add_argument("--reranker", default=None, help="Optional cross-encoder reranker name (e.g. bge-reranker-base)")
+    parser.add_argument(
+        "--reranker-ablation",
+        action="store_true",
+        help="Evaluate retrieval with reranker=none AND with --reranker (default: bge-reranker-base)",
+    )
     parser.add_argument(
         "--ragas-metrics",
         nargs="+",
@@ -152,20 +211,38 @@ def main() -> int:
     chunk_results: list[dict] = []
     ragas_scores: dict = {}
 
-    # ---- Phase 2: retrieval sweep ----
+    # ---- Phase 2: retrieval sweep (+ optional reranker ablation) ----
     if not args.skip_retrieval:
         chunks = _load_jsonl(args.chunks)
         if chunks:
-            print("retrieval: sweeping embedding models x top_k ...")
+            reranker_variants = (
+                [None, args.reranker or "bge-reranker-base"]
+                if args.reranker_ablation
+                else [args.reranker]
+            )
+            print("retrieval: sweeping embedding models x reranker x top_k ...")
             for model_name in args.models:
-                for top_k in args.top_k:
-                    try:
-                        metrics = asyncio.run(evaluate_config(dataset, chunks, model_name, top_k))
-                    except Exception as error:
-                        print(f"  {model_name} top_k={top_k} FAILED: {error}")
-                        continue
-                    print(f"  {json.dumps(metrics)}")
-                    retrieval_results.append(metrics)
+                for reranker_name in reranker_variants:
+                    for top_k in args.top_k:
+                        try:
+                            metrics = asyncio.run(
+                                evaluate_config(
+                                    dataset,
+                                    chunks,
+                                    model_name,
+                                    top_k,
+                                    reranker_name=reranker_name,
+                                )
+                            )
+                        except Exception as error:
+                            print(f"  {model_name} reranker={reranker_name or 'none'} top_k={top_k} FAILED: {error}")
+                            continue
+                        print(f"  {json.dumps(metrics)}")
+                        retrieval_results.append(metrics)
+                        try:
+                            _log_retrieval_mlflow(metrics)
+                        except Exception as error:  # MLflow is optional
+                            print(f"  mlflow logging skipped: {error}")
         else:
             print("retrieval: chunks file missing — skipping")
 
@@ -200,8 +277,30 @@ def main() -> int:
         ragas_chunks = _build(articles, **{k: v for k, v in ragas_chunk_params.items() if k != "chunk_label" and v})
         print(f"ragas: using best chunking from the sweep: {best_chunk['chunk_label']}")
 
+    baseline_ragas_scores: dict = {}
+    ragas_reranker = (args.reranker or "bge-reranker-base") if args.reranker_ablation else args.reranker
+    if args.reranker_ablation:
+        existing_scores_path = Path(settings.eval_scores_path)
+        if existing_scores_path.is_file():
+            try:
+                existing_payload = json.loads(existing_scores_path.read_text(encoding="utf-8"))
+                existing_scores = existing_payload.get("scores", {})
+                existing_params = existing_payload.get("params", {})
+                if (
+                    existing_params.get("reranker", "none") == "none"
+                    and existing_payload.get("questions") == len(dataset)
+                    and "faithfulness" in existing_scores
+                ):
+                    baseline_ragas_scores = {
+                        k: float(existing_scores[k])
+                        for k in ("faithfulness", "answer_relevancy", "context_precision", "context_recall")
+                        if k in existing_scores
+                    }
+            except Exception:
+                baseline_ragas_scores = {}
+
     if not args.skip_ragas:
-        print("ragas: evaluating the generation model (judge scores) ...")
+        print(f"ragas: evaluating the generation model (reranker={ragas_reranker or 'none'}) ...")
         from law_api.config import settings as app_settings
 
         from .ragas_eval import _run_pipeline
@@ -216,6 +315,7 @@ def main() -> int:
                 "judge_model": app_settings.eval_judge_model,
                 "embedding_model": app_settings.embedding_name,
                 "top_k": 5,
+                "reranker": ragas_reranker or "none",
                 "questions": len(dataset),
                 **ragas_chunk_params,
             }
@@ -228,6 +328,7 @@ def main() -> int:
                     app_settings.embedding_name,
                     5,
                     langfuse_client=langfuse,
+                    reranker_name=ragas_reranker,
                 )
             )
             ragas_scores = run_ragas_eval(
@@ -239,18 +340,52 @@ def main() -> int:
         except Exception as error:
             print(f"ragas evaluation failed: {error}")
 
-    if retrieval_results:
-        scores_path = Path(settings.eval_scores_path)
-        if scores_path.is_file():
-            try:
-                payload = json.loads(scores_path.read_text(encoding="utf-8"))
-                for res in retrieval_results:
+    scores_path = Path(settings.eval_scores_path)
+    if scores_path.is_file():
+        try:
+            payload = json.loads(scores_path.read_text(encoding="utf-8"))
+            if retrieval_results:
+                top5_candidates = [r for r in retrieval_results if "mrr@5" in r]
+                if top5_candidates:
+                    best_top5 = max(top5_candidates, key=lambda r: r["mrr@5"])
                     for k in ("hit_rate@5", "mrr@5", "hybrid_hit_at_5", "hybrid_mrr_at_5"):
-                        if k in res:
-                            payload.setdefault("scores", {})[k] = res[k]
-                scores_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            except Exception:
-                pass
+                        if k in best_top5:
+                            payload.setdefault("scores", {})[k] = best_top5[k]
+            if baseline_ragas_scores and ragas_scores:
+                payload["ablation"] = {
+                    "ragas_no_rerank": baseline_ragas_scores,
+                    "ragas_with_rerank": ragas_scores,
+                    "reranker": ragas_reranker or "none",
+                }
+                base_faith = baseline_ragas_scores.get("faithfulness", 0.0)
+                cur_faith = ragas_scores.get("faithfulness", 0.0)
+                winner_scores = ragas_scores if cur_faith >= base_faith else baseline_ragas_scores
+                winner_reranker = (ragas_reranker or "none") if cur_faith >= base_faith else "none"
+                for k, v in winner_scores.items():
+                    payload.setdefault("scores", {})[k] = v
+                payload.setdefault("params", {})["reranker"] = winner_reranker
+            scores_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    if chunk_results or retrieval_results:
+        winning = (
+            max(chunk_results, key=lambda i: next(v for k, v in i.items() if k.startswith("mrr@")))
+            if chunk_results
+            else max(retrieval_results, key=lambda i: next(v for k, v in i.items() if k.startswith("mrr@")))
+        )
+        try:
+            promoted = register_best_rag_config(
+                {**winning, **ragas_scores},
+                tracking_uri=settings.mlflow_tracking_uri,
+                experiment_name=settings.mlflow_experiment,
+            )
+            print(
+                f"MLflow Registry promoted {promoted['model_name']} v{promoted['version']} "
+                f"@{promoted['alias']}"
+            )
+        except Exception as error:
+            print(f"mlflow registry promotion failed (best-effort): {error}")
 
     report = _write_report(
         retrieval_results,
@@ -261,6 +396,8 @@ def main() -> int:
             "judge_model": _judge_label(),
             "questions": len(dataset),
         },
+        baseline_ragas_scores=baseline_ragas_scores or None,
+        active_reranker=ragas_reranker or "none",
     )
     print(f"\nreport written to {report}")
     return 0

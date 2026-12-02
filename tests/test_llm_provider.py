@@ -398,3 +398,35 @@ async def test_live_eval_infers_retrieval_metrics_and_continuous_bilingual_score
     assert payload["reciprocal_rank"] == 0.5
     assert 0.7 < payload["faithfulness"] < 1.0
     assert 0.6 < payload["answer_relevancy"] < 1.0
+
+
+def test_ragas_judge_llm_instantiation_for_gemini_and_vllm(monkeypatch):
+    from dataclasses import replace
+
+    from eval import ragas_eval
+
+    monkeypatch.setattr(
+        ragas_eval,
+        "settings",
+        replace(
+            ragas_eval.settings,
+            eval_judge_provider="gemini",
+            eval_judge_model="gemini-2.0-flash",
+            eval_judge_api_key="test-gemini-key",
+        ),
+    )
+    gemini_judge = ragas_eval._judge_llm()
+    assert gemini_judge.__class__.__name__ == "_ProviderRagasLLM"
+
+    monkeypatch.setattr(
+        ragas_eval,
+        "settings",
+        replace(
+            ragas_eval.settings,
+            eval_judge_provider="vllm",
+            eval_judge_model="Qwen/Qwen2.5-1.5B-Instruct",
+            eval_judge_base_url="http://127.0.0.1:8001/v1",
+        ),
+    )
+    vllm_judge = ragas_eval._judge_llm()
+    assert vllm_judge is not None

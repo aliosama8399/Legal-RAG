@@ -1,8 +1,8 @@
 """Extract bilingual law articles and citation-preserving chunks.
 
-This file is intentionally self-contained. It does not import the legacy
-``legal_rag.ingest`` pipeline. ``pdfplumber`` is used because word coordinates
-are required to separate the English left column from the Arabic right column.
+This file is intentionally self-contained for the ``law_api`` ingestion
+pipeline. ``pdfplumber`` is used because word coordinates are required to separate
+the English left column from the Arabic right column.
 """
 
 from __future__ import annotations
@@ -219,7 +219,7 @@ def _article_records(pdf_path: Path) -> list[dict]:
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as output:
+    with path.open("w", encoding="utf-8", newline="\n") as output:
         for record in records:
             output.write(json.dumps(record, ensure_ascii=False) + "\n")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
@@ -19,6 +20,9 @@ def _resolve_gemini_api_key(explicit: str) -> str:
         or os.getenv("LAW_API_LLM_API_KEY", "")
         or os.getenv("GEMINI_API_KEY", "")
         or os.getenv("GOOGLE_API_KEY", "")
+        or os.getenv("LAW_API_EVAL_JUDGE_API_KEY", "")
+        or os.getenv("EVAL_JUDGE_API_KEY", "")
+        or os.getenv("LAW_API_EVAL_GENERATION_API_KEY", "")
     )
 
 
@@ -93,24 +97,33 @@ class GeminiProvider(LLMInterface):
     ) -> str:
         self.last_usage = None
         payload = self._build_payload(prompt, system, temperature, max_tokens)
+        data: dict = {}
         async with httpx.AsyncClient(base_url=self._base_url, timeout=120.0) as client:
-            try:
-                response = await client.post(
-                    f"/models/{self._model_path()}:generateContent",
-                    headers=self._headers(),
-                    json=payload,
-                )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as error:
-                detail = error.response.text.strip() or error.response.reason_phrase
-                raise RuntimeError(
-                    f"Gemini request failed ({error.response.status_code}): {detail}"
-                ) from error
-            except httpx.TransportError as error:
-                raise RuntimeError(
-                    f"Cannot reach Gemini API at '{self._base_url}': {error}"
-                ) from error
-        data = response.json()
+            for attempt in range(4):
+                try:
+                    response = await client.post(
+                        f"/models/{self._model_path()}:generateContent",
+                        headers=self._headers(),
+                        json=payload,
+                    )
+                    if getattr(response, "status_code", 200) in (429, 503) and attempt < 3:
+                        await asyncio.sleep(1.5 * (2**attempt))
+                        continue
+                    response.raise_for_status()
+                    data = response.json()
+                    break
+                except httpx.HTTPStatusError as error:
+                    detail = error.response.text.strip() or error.response.reason_phrase
+                    raise RuntimeError(
+                        f"Gemini request failed ({error.response.status_code}): {detail}"
+                    ) from error
+                except httpx.TransportError as error:
+                    if attempt < 3:
+                        await asyncio.sleep(1.5 * (2**attempt))
+                        continue
+                    raise RuntimeError(
+                        f"Cannot reach Gemini API at '{self._base_url}': {error}"
+                    ) from error
         self._record_usage(data)
         return _extract_gemini_text(data)
 

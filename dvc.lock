@@ -1,13 +1,13 @@
 schema: '2.0'
 stages:
   build_corpus:
-    cmd: python src/data/prepare_law.py src/data/raw/egyptian_civil_code.pdf --output-dir
-      src/data/processed
+    cmd: python src/data/prepare_law.py src/data/raw/egyptian_civil_code.pdf 
+      --output-dir src/data/processed
     deps:
     - path: src/data/prepare_law.py
       hash: md5
-      md5: ed46401e4d3420adf1794d5f1e60691a
-      size: 12790
+      md5: 534a28c5ac897629293856646c0603b9
+      size: 12782
     - path: src/data/raw/egyptian_civil_code.pdf
       hash: md5
       md5: 5086ef5f16f15d856278db943e58e948
@@ -15,9 +15,9 @@ stages:
     outs:
     - path: src/data/processed/law_articles.jsonl
       hash: md5
-      md5: b4519bd6cab2ac267ae3a71b14117fd7
-      size: 1172439
+      md5: 658647a2db5d3ff30e72e633b4de1840
+      size: 1171290
     - path: src/data/processed/law_chunks.jsonl
       hash: md5
-      md5: a14181c42fb34e5dc1194c02ab743289
-      size: 2068668
+      md5: 6209eeca4f2160595fe8f64e741a4560
+      size: 2067302

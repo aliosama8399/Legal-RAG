@@ -1,17 +1,17 @@
 {
   "hit_at_k": 1.0,
-  "reciprocal_rank": 0.5,
+  "reciprocal_rank": 1.0,
   "retrieved_ranks": [
-    2
+    1
   ],
-  "faithfulness": 0.872,
-  "answer_relevancy": 0.6152,
+  "faithfulness": 0.9022,
+  "answer_relevancy": 0.9312,
   "judge_provider": "vllm",
   "judge_model": "Qwen/Qwen2.5-1.5B-Instruct",
-  "duration_seconds": 6.776,
+  "duration_seconds": 16.686,
   "question_preview": "",
   "embedding_model": "Omartificial-Intelligence-Space/Arabert-all-nli-triplet-Matryoshka",
   "generation_model": "Qwen/Qwen2.5-1.5B-Instruct",
   "top_k": null,
-  "written_at": "2026-11-17T07:23:15.737162+00:00"
+  "written_at": "2026-12-02T18:14:42.828266+00:00"
 }

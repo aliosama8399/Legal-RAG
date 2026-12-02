@@ -70,7 +70,7 @@ services:
     # which the 768m limit kills in a restart loop. Tracking needs neither.
     environment:
       MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
-    command: mlflow server --host 0.0.0.0 --port 5000 --workers 1 --allowed-hosts "mlflow:5000,localhost:5000,127.0.0.1:5000" --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root file:///mlflow/artifacts
+    command: mlflow server --host 0.0.0.0 --port 5000 --workers 1 --allowed-hosts "mlflow:5000,localhost:5000,127.0.0.1:5000" --backend-store-uri sqlite:///mlflow/mlflow.db --serve-artifacts --artifacts-destination /mlflow/artifacts
     ports:
       - "5000:5000"
     volumes:
@@ -303,6 +303,8 @@ services:
       - "9091:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
       # Provisioning does the datasource/dashboard wiring, so the UI is useful
       # on first load instead of showing an empty dashboard list.
       GF_PROVISIONING_ENABLED: "true"
@@ -325,10 +327,11 @@ services:
   # silently re-pulls a multi-GB image whenever upstream moves.
   vllm:
     image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+    profiles: [ "gpu" ]
     restart: ${RESTART_POLICY:-no}
     logging: *default-logging
     command: >-
-      --model ${VLLM_MODEL:-Qwen/Qwen2.5-1.5B-Instruct} --dtype float16 --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.75} --max-model-len ${VLLM_MAX_MODEL_LEN:-2048} --max-num-seqs ${VLLM_MAX_NUM_SEQS:-8} --enforce-eager ${VLLM_QUANTIZATION:+--quantization ${VLLM_QUANTIZATION}} ${VLLM_LOAD_FORMAT:+--load-format ${VLLM_LOAD_FORMAT}}
+      --model ${VLLM_MODEL:-Qwen/Qwen2.5-1.5B-Instruct} --dtype float16 --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.75} --max-model-len ${VLLM_MAX_MODEL_LEN:-8192} --max-num-seqs ${VLLM_MAX_NUM_SEQS:-8} --enforce-eager ${VLLM_QUANTIZATION:+--quantization ${VLLM_QUANTIZATION}} ${VLLM_LOAD_FORMAT:+--load-format ${VLLM_LOAD_FORMAT}}
 
     ports:
       - "8001:8000"
@@ -363,10 +366,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.bento
+    profiles: [ "gpu" ]
     restart: ${RESTART_POLICY:-no}
     logging: *default-logging
     mem_limit: ${BENTO_MEM_LIMIT:-4g}
-    cpus: ${BENTO_CPUS:-2}
+    cpus: ${BENTO_CPUS:-4}
     depends_on:
       qdrant:
         condition: service_healthy
@@ -388,7 +392,8 @@ services:
       LAW_API_HYBRID_SEARCH: ${LAW_API_HYBRID_SEARCH:-true}
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
-      LAW_API_RERANK: "true"
+      LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
+      LAW_API_RERANK: ${LAW_API_RERANK:-true}
       LAW_API_RERANKER: bge-reranker-base
       LAW_API_RERANK_CANDIDATES: "10"
       LAW_API_RERANK_MAX_LENGTH: "256"
@@ -441,6 +446,86 @@ services:
       # sentence-transformers weights (embedding model + reranker), shared with vLLM.
       - hf_cache:/root/.cache/huggingface
     # BentoML's own health endpoint (the FastAPI app is mounted under it).
+    healthcheck:
+      test: [ "CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/healthz', timeout=2)\"" ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 1m
+
+  # ---- CPU-only serving path (no GPU required: mock / ollama / gemini / openai) ----
+  # Start with: COMPOSE_PROFILES=cpu docker compose up -d
+  ollama:
+    image: ollama/ollama:latest
+    profiles: [ "cpu" ]
+    restart: ${RESTART_POLICY:-no}
+    logging: *default-logging
+    mem_limit: 4g
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+  bento-api-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile.bento
+    profiles: [ "cpu" ]
+    restart: ${RESTART_POLICY:-no}
+    logging: *default-logging
+    mem_limit: ${BENTO_MEM_LIMIT:-4g}
+    cpus: ${BENTO_CPUS:-4}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      default:
+        aliases:
+          - bento-api
+    environment:
+      LAW_API_STORAGE_PROVIDER: qdrant
+      LAW_API_QDRANT_URL: http://qdrant:6333
+      LAW_API_QDRANT_COLLECTION: law_chunks
+      LAW_API_POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/legal
+      LAW_API_LLM_PROVIDER: ${CPU_LLM_PROVIDER:-mock}
+      LAW_API_LLM_MODEL: ${CPU_LLM_MODEL:-qwen2.5:1.5b}
+      LAW_API_LLM_BASE_URL: ${CPU_LLM_BASE_URL:-http://ollama:11434/v1}
+      LAW_API_LLM_API_KEY: ${LAW_API_LLM_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LAW_API_AUTH_REQUIRED: ${LAW_API_AUTH_REQUIRED:-false}
+      LAW_API_JWT_SECRET: ${LAW_API_JWT_SECRET:-dev-only-jwt-secret-change-in-prod}
+      LAW_API_RATE_LIMIT_RPM: ${LAW_API_RATE_LIMIT_RPM:-120}
+      LAW_API_HYBRID_SEARCH: ${LAW_API_HYBRID_SEARCH:-true}
+      LAW_API_UPLOAD_DIR: /app/storage/uploads
+      LAW_API_PENDING_DIR: /app/storage/pending
+      LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
+      LAW_API_RERANK: ${LAW_API_RERANK:-true}
+      LAW_API_RERANKER: bge-reranker-base
+      LAW_API_RERANK_CANDIDATES: "10"
+      LAW_API_RERANK_MAX_LENGTH: "256"
+      LAW_API_PRELOAD_MODELS: ${LAW_API_PRELOAD_MODELS:-false}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      LAW_API_EVAL_SCORES_PATH: /app/data/eval/latest_scores.json
+      LAW_API_EVAL_LIVE_SCORES_PATH: /app/data/runtime/latest_live_eval.json
+      LAW_API_EVAL_JUDGE_PROVIDER: ${EVAL_JUDGE_PROVIDER:-mock}
+      LAW_API_EVAL_JUDGE_BASE_URL: ${EVAL_JUDGE_BASE_URL:-http://ollama:11434/v1}
+      LAW_API_EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-qwen2.5:1.5b}
+      LAW_API_EVAL_JUDGE_API_KEY: ${EVAL_JUDGE_API_KEY:-}
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_DISABLE_XET: "1"
+    ports:
+      - "8000:3000"
+    volumes:
+      - ./storage/uploads:/app/storage/uploads
+      - ./storage/pending:/app/storage/pending
+      - ./src/data/processed:/app/src/data/processed:ro
+      - ./src/data/raw:/app/src/data/raw:ro
+      - ./data/eval:/app/data/eval:ro
+      - ./data/runtime:/app/data/runtime
+      - hf_cache:/root/.cache/huggingface
     healthcheck:
       test: [ "CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/healthz', timeout=2)\"" ]
       interval: 15s
@@ -522,7 +607,7 @@ services:
     logging: *default-logging
     mem_limit: 256m
     depends_on:
-      bento-api:
+      qdrant:
         condition: service_healthy
     ports:
       - "8080:80"
@@ -536,7 +621,7 @@ services:
   #   reports/locust_report.csv
   # Run it with:  docker compose --profile loadtest run --rm loadtest
   loadtest:
-    image: python:3.12-slim-bookworm
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     profiles: [ "loadtest" ]
     logging: *default-logging
     working_dir: /app
@@ -546,7 +631,26 @@ services:
       - /bin/sh
       - -c
       - >-
-        pip install --quiet --no-cache-dir locust httpx && mkdir -p reports && locust -f locustfile.py --host http://bento-api:3000 --headless -u 50 -r 5 -t 3m --only-summary --html reports/locust_report.html --csv reports/locust_report
+        mkdir -p reports && uvx --with httpx locust -f locustfile.py --host http://bento-api:3000 --headless -u 50 -r 5 -t 3m --only-summary --html reports/locust_report.html --csv reports/locust_report
+
+  # ---- Interactive Locust Web Dashboard (:8089) ----
+  # Open http://localhost:8089 to run or inspect live load tests in the browser.
+  locust-ui:
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    profiles: [ "loadtest", "metrics" ]
+    restart: ${RESTART_POLICY:-no}
+    logging: *default-logging
+    mem_limit: 512m
+    working_dir: /app
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./:/app
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        uvx --with httpx locust -f locustfile.py --host http://bento-api:3000 --web-host 0.0.0.0 --web-port 8089
 
   # ---- Ragas evaluation job (one-shot, inside the docker network) ----
   # Run it with:  docker compose --profile eval run --rm eval-job
@@ -677,6 +781,7 @@ volumes:
   qdrant_data:
   pg_data:
   mlflow_data:
+  ollama_data:
   grafana_data:
   alertmanager_data:
   airflow_data: # Persistent venv + uv download cache for the bento services. Referenced by

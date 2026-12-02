@@ -1,18 +1,33 @@
 {
   "scores": {
-    "faithfulness": 1.0,
-    "answer_relevancy": 1.0,
-    "hybrid_hit_at_5": 0.7222,
-    "hybrid_mrr_at_5": 0.4793,
-    "hit_rate@5": 0.0,
-    "mrr@5": 0.0
+    "faithfulness": 0.7854938271604938,
+    "answer_relevancy": 0.7451214368807584,
+    "hit_rate@5": 0.8333,
+    "mrr@5": 0.7778,
+    "hybrid_hit_at_5": 0.8333,
+    "hybrid_mrr_at_5": 0.7778
   },
   "params": {
+    "generation_provider": "vllm",
     "generation_model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "judge_provider": "vllm",
     "judge_model": "Qwen/Qwen2.5-1.5B-Instruct",
     "embedding_model": "arabert-all-nli-triplet-matryoshka",
+    "top_k": "5",
+    "reranker": "none",
     "questions": "54"
   },
   "questions": 54,
-  "written_at": "2026-11-17T10:00:00+00:00"
+  "written_at": "2026-12-02T17:41:29.542924+00:00",
+  "ablation": {
+    "ragas_no_rerank": {
+      "faithfulness": 0.7854938271604938,
+      "answer_relevancy": 0.7451214368807584
+    },
+    "ragas_with_rerank": {
+      "faithfulness": 0.7547169811320755,
+      "answer_relevancy": 0.7346873479386301
+    },
+    "reranker": "bge-reranker-base"
+  }
 }

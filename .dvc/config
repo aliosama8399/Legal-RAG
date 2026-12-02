@@ -1,4 +1,9 @@
 [core]
-    remote = localstorage
-['remote "localstorage"']
-    url = .dvc/local_remote
+    remote = gdrive
+['remote "gdrive"']
+    url = gdrive://1OoII14Uhxx0-sGC-0cANZnGUcpLPfmg1
+    gdrive_acknowledge_abuse = true
+['remote "github_http"']
+    url = https://raw.githubusercontent.com/aliosama8399/Legal-RAG/fix/rubric-remediation/data/dvc_remote
+['remote "repo_cache"']
+    url = ../data/dvc_remote

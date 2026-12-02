@@ -18,6 +18,7 @@ from data.prepare_law import _article_records, build_chunks
 from law_api.config import settings
 
 from .dataset import DATASET_PATH, _load_jsonl
+from .mlflow_registry import register_best_rag_config
 from .retrieval_eval import evaluate_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +79,11 @@ def _log_mlflow(metrics: dict, extra_params: dict | None = None) -> None:
             mlflow.set_tag("eval_phase", "chunks")
             mlflow.log_params({"embedding_model": metrics["embedding_model"], **extra_params})
             mlflow.log_metrics(
-                {key: value for key, value in metrics.items() if isinstance(value, int | float)}
+                {
+                    key.replace("@", "_at_"): float(value)
+                    for key, value in metrics.items()
+                    if isinstance(value, int | float) and not isinstance(value, bool)
+                }
             )
     except Exception as error:
         print(f"mlflow logging failed (best-effort): {error}")
@@ -114,6 +119,18 @@ def main() -> int:
     best = max(results, key=lambda item: item[f"mrr@{args.top_k}"])
     print("\nBest chunking configuration by MRR:")
     print(json.dumps(best, indent=2, ensure_ascii=False))
+    try:
+        promoted = register_best_rag_config(
+            best,
+            tracking_uri=settings.mlflow_tracking_uri,
+            experiment_name=settings.mlflow_experiment,
+        )
+        print(
+            f"MLflow Registry promoted {promoted['model_name']} v{promoted['version']} "
+            f"@{promoted['alias']}"
+        )
+    except Exception as error:
+        print(f"mlflow registry promotion failed (best-effort): {error}")
     return 0
 
 
