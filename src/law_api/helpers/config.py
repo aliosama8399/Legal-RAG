@@ -60,7 +60,7 @@ class Settings:
         default=os.getenv("VLLM_MODEL") or "Qwen/Qwen2.5-1.5B-Instruct",
     )
     llm_base_url: str = _env_or_yaml("LAW_API_LLM_BASE_URL", "llm", "base_url")
-    llm_api_key: str = os.getenv("LAW_API_LLM_API_KEY", "")
+    llm_api_key: str = os.getenv("LAW_API_LLM_API_KEY") or os.getenv("CPU_LLM_API_KEY", "")
     llm_temperature: float = float(_env_or_yaml("LAW_API_LLM_TEMPERATURE", "llm", "temperature", default="0.0"))
     llm_max_tokens: int = int(_env_or_yaml("LAW_API_LLM_MAX_TOKENS", "llm", "max_tokens", default="512"))
     rag_top_k: int = int(_env_or_yaml("LAW_API_RAG_TOP_K", "rag", "top_k", default="5"))
@@ -165,6 +165,19 @@ class Settings:
     s3_bucket: str = os.getenv("S3_BUCKET", "legal-rag-docs")
     s3_access_key: str = os.getenv("S3_ACCESS_KEY", "")
     s3_secret_key: str = os.getenv("S3_SECRET_KEY", "")
+    auto_seed_corpus: bool = (
+        os.getenv("LAW_API_AUTO_SEED_CORPUS", "false").lower() in ("true", "1", "yes", "on")
+    )
+    corpus_seed_path: Path | None = (
+        Path(os.environ["LAW_API_CORPUS_SEED_PATH"])
+        if os.getenv("LAW_API_CORPUS_SEED_PATH")
+        else None
+    )
+    seed_embeddings_path: Path | None = (
+        Path(os.environ["LAW_API_SEED_EMBEDDINGS_PATH"])
+        if os.getenv("LAW_API_SEED_EMBEDDINGS_PATH")
+        else None
+    )
     saas_db_path: Path | None = (
         Path(os.environ["LAW_API_SAAS_DB_PATH"]) if os.getenv("LAW_API_SAAS_DB_PATH") else None
     )

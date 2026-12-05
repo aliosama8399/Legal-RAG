@@ -14,18 +14,20 @@ rerank → citation-grounded prompt → configurable LLM provider → PII guardr
 
 ## Quickstart & Running Modes
 
-### 3-command quickstart (Docker, CPU only — no GPU required)
+### 3-command quickstart (Docker, CPU only — no GPU or keys required)
 
 ```bash
-cp .env.example .env                                  # 1. config (set COMPOSE_PROFILES=cpu, CPU_LLM_PROVIDER=mock|ollama|gemini|openai)
-COMPOSE_PROFILES=cpu docker compose up -d --build     # 2. qdrant + bento-api-cpu (+ ollama) on :8000
+cp .env.example .env                                         # 1. config (defaults to CPU mock mode — zero edits needed)
+COMPOSE_PROFILES=cpu docker compose up -d --build --wait     # 2. qdrant + bento-api-cpu (+ ollama) on :8000, auto-seeds corpus
 curl -X POST http://localhost:8000/api/v1/ask -H 'Content-Type: application/json' \
   -d '{"question":"What are the grounds for contract nullity?","top_k":5}'   # 3. ask
 ```
 
-`CPU_LLM_PROVIDER=mock` needs nothing else; `gemini` / `openai` need `CPU_LLM_API_KEY`;
-`ollama` pulls `CPU_LLM_MODEL` into the bundled `ollama` container. The GPU path
-(`COMPOSE_PROFILES=gpu`) swaps in vLLM (`Qwen/Qwen2.5-1.5B-Instruct`, NF4).
+On first boot over an empty Qdrant volume, `bento-api-cpu` (`LAW_API_AUTO_SEED_CORPUS=true`)
+automatically seeds all 1,149 articles / 1,366 Egyptian Civil Code chunks (`data/dvc_remote`).
+`CPU_LLM_PROVIDER=mock` needs no keys; `gemini` / `openai` use `LAW_API_LLM_API_KEY` (or
+`GEMINI_API_KEY` / `OPENAI_API_KEY`); `ollama` pulls `CPU_LLM_MODEL` into the bundled `ollama`
+container. The GPU path (`COMPOSE_PROFILES=gpu`) swaps in vLLM (`Qwen/Qwen2.5-1.5B-Instruct`, NF4).
 
 ### Option A: Clean Machine / CPU-Only Mock Mode (No GPU or External Keys Needed)
 
@@ -33,8 +35,8 @@ curl -X POST http://localhost:8000/api/v1/ask -H 'Content-Type: application/json
 # 1. install Python dependencies
 uv sync
 
-# 2. run locally without a GPU or external API keys
-LAW_API_LLM_PROVIDER=mock LAW_API_RERANK=false uv run uvicorn law_api.main:app --host 127.0.0.1 --port 8000
+# 2. run locally without a GPU or external API keys (auto-seeds corpus if Qdrant is empty)
+LAW_API_LLM_PROVIDER=mock LAW_API_RERANK=false LAW_API_AUTO_SEED_CORPUS=true uv run uvicorn law_api.main:app --host 127.0.0.1 --port 8000
 
 # 3. optional: start the SaaS React workspace UI (in a second terminal)
 cd frontend && npm ci && npm run dev   # http://localhost:5173
@@ -302,7 +304,8 @@ stack on a 12-core / 16 GB machine will saturate the CPU.
 
 | Profile | Adds | Command |
 |---|---|---|
-| *(default)* | `qdrant`, `vllm`, `bento-api` | `docker compose up -d` |
+| `cpu` *(default in `.env.example`)* | `qdrant`, `ollama`, `bento-api-cpu` | `COMPOSE_PROFILES=cpu docker compose up -d` |
+| `gpu` | `qdrant`, `vllm`, `bento-api` | `COMPOSE_PROFILES=gpu docker compose up -d` |
 | `ui` | `frontend` — React + nginx on :8080 | `docker compose --profile ui up -d` |
 | `canary` | `bento-canary` on :8002 | `docker compose --profile canary up -d` |
 | `tracking` | `mlflow` on :5000 | `docker compose --profile tracking up -d` |
@@ -526,7 +529,7 @@ Raw PDF sources and processed JSONL corpus artifacts (`src/data/raw/egyptian_civ
 | Remote | URI | Purpose |
 |---|---|---|
 | `gdrive` *(default)* | `gdrive://1OoII14Uhxx0-sGC-0cANZnGUcpLPfmg1` | Google Drive remote (requires a custom Google Cloud `gdrive_client_id` + OAuth login, as Google blocks DVC's legacy shared default client) |
-| `github_http` | `https://raw.githubusercontent.com/aliosama8399/Legal-RAG/fix/rubric-remediation/data/dvc_remote` | Zero-auth HTTPS fallback for remote `dvc pull -r github_http` |
+| `github_http` | `https://raw.githubusercontent.com/aliosama8399/Legal-RAG/main/data/dvc_remote` | Zero-auth HTTPS fallback for remote `dvc pull -r github_http` |
 | `repo_cache` | `../data/dvc_remote` | Local repository cache used by CI & fresh clones (`dvc pull -r repo_cache && dvc repro`) |
 
 ---

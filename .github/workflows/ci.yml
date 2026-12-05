@@ -36,8 +36,8 @@ jobs:
       - name: Validate Docker Compose (GPU & CPU profiles)
         run: |
           cp .env.example .env
-          docker compose config -q
           COMPOSE_PROFILES=cpu docker compose config -q
+          COMPOSE_PROFILES=gpu docker compose config -q
 
   frontend:
     runs-on: ubuntu-latest

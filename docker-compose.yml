@@ -393,6 +393,8 @@ services:
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
       LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
+      LAW_API_AUTO_SEED_CORPUS: ${LAW_API_AUTO_SEED_CORPUS:-true}
+      LAW_API_SEED_EMBEDDINGS_PATH: /app/data/dvc_remote/seed_embeddings_arabert.npz
       LAW_API_RERANK: ${LAW_API_RERANK:-true}
       LAW_API_RERANKER: bge-reranker-base
       LAW_API_RERANK_CANDIDATES: "10"
@@ -439,6 +441,7 @@ services:
       # Prometheus bridge cannot see latest_scores.json / latest_drift.json, so
       # the faithfulness alert gauges silently stay at zero.
       - ./data/eval:/app/data/eval:ro
+      - ./data/dvc_remote:/app/data/dvc_remote:ro
       # Live per-request scores are written by the API itself, so they cannot live
       # on the read-only eval mount above. This directory holds runtime state
       # only; evaluation evidence stays immutable to the serving process.
@@ -490,7 +493,7 @@ services:
       LAW_API_LLM_PROVIDER: ${CPU_LLM_PROVIDER:-mock}
       LAW_API_LLM_MODEL: ${CPU_LLM_MODEL:-qwen2.5:1.5b}
       LAW_API_LLM_BASE_URL: ${CPU_LLM_BASE_URL:-http://ollama:11434/v1}
-      LAW_API_LLM_API_KEY: ${LAW_API_LLM_API_KEY:-}
+      LAW_API_LLM_API_KEY: ${LAW_API_LLM_API_KEY:-${CPU_LLM_API_KEY:-}}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LAW_API_AUTH_REQUIRED: ${LAW_API_AUTH_REQUIRED:-false}
@@ -500,7 +503,9 @@ services:
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
       LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
-      LAW_API_RERANK: ${LAW_API_RERANK:-true}
+      LAW_API_AUTO_SEED_CORPUS: ${LAW_API_AUTO_SEED_CORPUS:-true}
+      LAW_API_SEED_EMBEDDINGS_PATH: /app/data/dvc_remote/seed_embeddings_arabert.npz
+      LAW_API_RERANK: ${LAW_API_RERANK:-false}
       LAW_API_RERANKER: bge-reranker-base
       LAW_API_RERANK_CANDIDATES: "10"
       LAW_API_RERANK_MAX_LENGTH: "256"
@@ -524,6 +529,7 @@ services:
       - ./src/data/processed:/app/src/data/processed:ro
       - ./src/data/raw:/app/src/data/raw:ro
       - ./data/eval:/app/data/eval:ro
+      - ./data/dvc_remote:/app/data/dvc_remote:ro
       - ./data/runtime:/app/data/runtime
       - hf_cache:/root/.cache/huggingface
     healthcheck:
@@ -561,6 +567,9 @@ services:
       LAW_API_LLM_BASE_URL: http://vllm:8000/v1
       LAW_API_UPLOAD_DIR: /app/storage/uploads
       LAW_API_PENDING_DIR: /app/storage/pending
+      LAW_API_SAAS_DB_PATH: /app/data/runtime/saas_state.db
+      LAW_API_AUTO_SEED_CORPUS: ${LAW_API_AUTO_SEED_CORPUS:-true}
+      LAW_API_SEED_EMBEDDINGS_PATH: /app/data/dvc_remote/seed_embeddings_arabert.npz
       # The canary's only difference: a wider net with reranking on.
       LAW_API_RAG_TOP_K: ${CANARY_TOP_K:-8}
       LAW_API_RERANK: "true"
@@ -585,6 +594,7 @@ services:
       - ./storage/pending:/app/storage/pending
       - ./src/data/processed:/app/src/data/processed:ro
       - ./src/data/raw:/app/src/data/raw:ro
+      - ./data/dvc_remote:/app/data/dvc_remote:ro
       - uv_venv:/opt/venv
       - uv_cache:/root/.cache/uv
       - hf_cache:/root/.cache/huggingface

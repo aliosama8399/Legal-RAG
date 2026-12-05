@@ -7,13 +7,18 @@ startup hook — safe under both plain uvicorn and bento.
 """
 
 import asyncio
+import json
+import logging
+from pathlib import Path
 
+import numpy as np
 from fastapi import FastAPI
 
 from .auth.store import TenantStore
-from .config import Settings
+from .config import PROJECT_ROOT, Settings
 from .config import settings as default_settings
 from .jobs.ingestion_worker import IngestionJobManager
+from .models.schemes import LawChunk
 from .services import DocumentIngestionService, RAGQueryService
 from .stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from .stores.llm.LLMProviderFactory import LLMProviderFactory
@@ -21,6 +26,115 @@ from .stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
 from .stores.vectordb.VectorDBProviderFactory import VectorDBProviderFactory
 from .tracking.langfuse_tracker import LangfuseTracker
 from .tracking.mlflow_tracker import MLflowTracker
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_SEED_CHUNKS_BLOB = "62/09eeca4f2160595fe8f64e741a4560"
+_DEFAULT_SEED_NPZ = "seed_embeddings_arabert.npz"
+
+
+def _resolve_seed_chunks_path(resolved: Settings) -> Path | None:
+    if resolved.corpus_seed_path is not None:
+        return resolved.corpus_seed_path if resolved.corpus_seed_path.is_file() else None
+    candidates: list[Path] = []
+    for base in (Path("/app"), PROJECT_ROOT):
+        candidates.append(base / "src" / "data" / "processed" / "law_chunks.jsonl")
+        candidates.append(base / "data" / "dvc_remote" / "files" / "md5" / _DEFAULT_SEED_CHUNKS_BLOB)
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _resolve_seed_embeddings_path(resolved: Settings) -> Path | None:
+    if resolved.seed_embeddings_path is not None:
+        return resolved.seed_embeddings_path if resolved.seed_embeddings_path.is_file() else None
+    candidates = [
+        base / "data" / "dvc_remote" / _DEFAULT_SEED_NPZ
+        for base in (Path("/app"), PROJECT_ROOT)
+    ]
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _load_validated_chunks(chunks_path: Path) -> tuple[list[dict], int]:
+    raw_lines = [line for line in chunks_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    chunks = [LawChunk.model_validate(json.loads(line)).model_dump() for line in raw_lines]
+    article_count = len({int(chunk["article_number"]) for chunk in chunks})
+    return chunks, article_count
+
+
+def _load_precomputed_embeddings(
+    npz_path: Path, expected_model_id: str, expected_chunk_ids: list[str]
+) -> list[list[float]] | None:
+    try:
+        with np.load(npz_path, allow_pickle=False) as archive:
+            model_id = str(archive["model_id"].item())
+            chunk_ids = list(archive["chunk_ids"].tolist())
+            if model_id != expected_model_id or chunk_ids != expected_chunk_ids:
+                return None
+            return archive["vectors"].astype(np.float32).tolist()
+    except Exception as exc:
+        logger.warning("Ignoring precomputed seed embeddings at %s: %s", npz_path, exc)
+        return None
+
+
+async def _auto_seed_corpus_if_empty(
+    resolved: Settings,
+    storage,
+    embedder,
+    tenant_store: TenantStore | None,
+) -> None:
+    """Seed the default tenant corpus on first boot when storage is empty."""
+    existing = await storage.list_documents(tenant_id=resolved.default_tenant_id)
+    if existing:
+        return
+
+    chunks_path = _resolve_seed_chunks_path(resolved)
+    if chunks_path is None:
+        logger.warning("LAW_API_AUTO_SEED_CORPUS is enabled, but no seed chunks file was found.")
+        return
+
+    chunks, article_count = await asyncio.to_thread(_load_validated_chunks, chunks_path)
+    if not chunks:
+        return
+
+    expected_ids = [chunk["chunk_id"] for chunk in chunks]
+    embeddings: list[list[float]] | None = None
+    npz_path = _resolve_seed_embeddings_path(resolved)
+    if npz_path is not None:
+        embeddings = await asyncio.to_thread(
+            _load_precomputed_embeddings, npz_path, embedder.model_id, expected_ids
+        )
+
+    if embeddings is None:
+        texts = [chunk["chunk_text"] for chunk in chunks]
+        embeddings = []
+        for start in range(0, len(texts), 64):
+            embeddings.extend(await embedder.encode(texts[start : start + 64]))
+
+    document_id, _ = await storage.save_document(
+        "egyptian_civil_code.pdf",
+        "src/data/raw/egyptian_civil_code.pdf",
+        article_count,
+        chunks,
+        embeddings,
+        embedder.model_id,
+        tenant_id=resolved.default_tenant_id,
+    )
+    if tenant_store is not None:
+        tenant_store.upsert_document_meta(
+            tenant_id=resolved.default_tenant_id,
+            document_id=document_id,
+            filename="egyptian_civil_code.pdf",
+            article_count=article_count,
+            chunk_count=len(chunks),
+            status="ready",
+            embedding_model=embedder.model_id,
+        )
+    logger.info(
+        "Auto-seeded %d articles (%d chunks) from %s into document_id=%d.",
+        article_count,
+        len(chunks),
+        chunks_path,
+        document_id,
+    )
 
 
 def _initialized(app: FastAPI) -> bool:
@@ -73,6 +187,8 @@ async def initialize_services(
             await embedder.warmup()
         if reranker is not None and hasattr(reranker, "warmup"):
             await reranker.warmup()
+    if resolved.auto_seed_corpus:
+        await _auto_seed_corpus_if_empty(resolved, storage, embedder, tenant_store)
 
     state = app.state
     state.settings = resolved

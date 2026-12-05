@@ -282,3 +282,55 @@ def test_document_ids_survive_restarts_without_embedding(tmp_path: Path, cached_
         )
         assert second.status_code == 201
         assert second.json()["document_id"] == 2
+
+
+def test_auto_seed_corpus_bootstraps_empty_storage(tmp_path: Path, cached_law_artifacts):
+    _, _, _, chunks_path = cached_law_artifacts
+    seed_subset = tmp_path / "seed_chunks.jsonl"
+    lines = [
+        line
+        for line in chunks_path.read_text(encoding="utf-8").splitlines()
+        if '"article_number": 147' in line or '"article_number": 1,' in line
+    ]
+    seed_subset.write_text("\n".join(lines[:10]) + "\n", encoding="utf-8")
+
+    seeded_settings = Settings(
+        upload_dir=tmp_path / "uploads",
+        pending_dir=tmp_path / "pending",
+        storage_provider="qdrant-local",
+        qdrant_path=tmp_path / "qdrant",
+        qdrant_collection="law_chunks_autoseed",
+        rag_rerank_enabled=False,
+        auto_seed_corpus=True,
+        corpus_seed_path=seed_subset,
+    )
+    with TestClient(
+        create_app(
+            settings=seeded_settings,
+            enable_tracking=False,
+            embedder=FakeEmbedder(),
+            llm=FakeLLMProvider(),
+        )
+    ) as client:
+        ready = client.get("/api/v1/health/ready")
+        assert ready.status_code == 200
+        assert ready.json()["documents_indexed"] == 1
+        ask = client.post(
+            "/api/v1/ask",
+            json={"question": "What does article 147 say?", "top_k": 3},
+        )
+        assert ask.status_code == 200
+        assert len(ask.json()["sources"]) >= 1
+
+    # Re-opening over populated storage stays idempotent (still 1 seeded document).
+    with TestClient(
+        create_app(
+            settings=seeded_settings,
+            enable_tracking=False,
+            embedder=FakeEmbedder(),
+            llm=FakeLLMProvider(),
+        )
+    ) as client_reopened:
+        docs = client_reopened.get("/api/v1/documents")
+        assert docs.status_code == 200
+        assert len(docs.json()) == 1
